@@ -1,0 +1,1264 @@
+"""Orquestador de Sesión por Bloques del DJ AI (TidalFast DJ).
+
+Implementa:
+- Estados: `idle`, `thinking`, `speaking`, `playing`, `paused`, `error`.
+- Lock de transición para evitar que dos cambios de bloque se pisen.
+- Prefetch en segundo plano al llegar a las últimas 2 canciones del bloque (IA + resolución
+  en 3 pasadas en TIDAL + audio TTS). Se invalida si el usuario salta ≥2 temas o da Dislike.
+- Monitor continuo (~2.5 s):
+  * Detecta automáticamente escuchas completadas (≥72% -> +15 XP) y skips tempranos (<26 s -> +4 XP).
+  * Dispara el siguiente bloque automáticamente al llegar al fin natural (EOF) del último tema.
+  * Refresca el perfil musical del usuario cada 5 sets (mínimo cada 30 min).
+- Soporte completo de transporte del bloque (Prev, Play/Pause, Stop, Next, salto por índice),
+  Like (♥ +XP), Dislike (✖ NOPE), Cambiar Vibe (detecta vibe rechazada <75 s),
+  Fijar Vibe (LOCK), Pedido Libre y Hablar Ahora.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from audio_engine import AudioEngine
+from dj_brain import DJBrain
+from dj_memory import DJMemory, primary_artist_name
+from tidal_engine import StreamInfo, TidalEngine, TrackMetadata
+from track_preloader import InMemoryStreamBridge, NextTrackPreloader
+from voice_engine import VoiceEngine
+
+logger = logging.getLogger(__name__)
+
+MONITOR_INTERVAL_SECONDS: float = 2.5
+COMPLETION_RATIO_THRESHOLD: float = 0.72
+EARLY_SKIP_SECONDS: float = 26.0
+REJECTED_VIBE_WINDOW_SECONDS: float = 75.0
+PROFILE_REFRESH_EVERY_SETS: int = 5
+PROFILE_REFRESH_MIN_TTL_SECONDS: float = 1800.0
+
+
+@dataclass(slots=True)
+class CuratedBlock:
+    """Bloque completo listo para reproducirse en orden."""
+
+    vibe_title: str
+    vibe_tag: str
+    pillar: str
+    script: str
+    tracks: list[TrackMetadata]
+    voice_path: Optional[Path]
+    mode: str
+    started_at: float = field(default_factory=time.time)
+    genre_family: str = ""
+
+
+class DJSession:
+    """Orquestador central de sesiones continuas del AI DJ sobre TIDAL y AudioEngine."""
+
+    def __init__(
+        self,
+        tidal: TidalEngine,
+        audio: AudioEngine,
+        memory: DJMemory,
+        brain: Optional[DJBrain],
+        voice: VoiceEngine,
+        *,
+        tracks_per_block: int = 5,
+        auto_dj: bool = True,
+        on_state_change: Optional[Callable[[str, str], None]] = None,
+        on_block_change: Optional[Callable[[CuratedBlock, int], None]] = None,
+        on_track_change: Optional[Callable[[StreamInfo, int, int], None]] = None,
+        on_stats_change: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_script_change: Optional[Callable[[str], None]] = None,
+        on_auto_dj_change: Optional[Callable[[bool], None]] = None,
+    ) -> None:
+        self.tidal = tidal
+        self.audio = audio
+        self.memory = memory
+        self.brain = brain
+        self.voice = voice
+
+        self.on_state_change = on_state_change
+        self.on_block_change = on_block_change
+        self.on_track_change = on_track_change
+        self.on_stats_change = on_stats_change
+        self.on_script_change = on_script_change
+        self.on_auto_dj_change = on_auto_dj_change
+
+        self._lock = threading.RLock()
+        self._transition_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._prefetch_done = threading.Event()
+        self._prefetch_done.set()
+
+        self._state: str = "idle"
+        self._status_message: str = "Presiona START DJ o elige música en 🔍 EXP"
+        self._tracks_per_block: int = max(3, min(8, int(tracks_per_block)))
+        self._auto_dj: bool = bool(auto_dj and brain is not None)
+        self._vibe_locked: bool = False
+        self._active_prompt: str = ""
+        self._manual_seed_context: str = ""
+
+        # Perfil de gustos cacheado y refrescado cada 5 sets (mín. cada 30 min)
+        self._taste_profile: dict[str, list[str]] = {}
+        self._sets_since_profile_refresh: int = PROFILE_REFRESH_EVERY_SETS
+        self._last_profile_refresh_mono: float = 0.0
+
+        # Bloque activo y prefetch
+        self._current_block: Optional[CuratedBlock] = None
+        self._current_index: int = -1
+        self._current_stream: Optional[StreamInfo] = None
+        self._track_completed_credited: bool = False
+        self._skips_in_block: int = 0
+        self._block_generation: int = 0
+        self._play_request_seq: int = 0
+        self._prefetched_for_gen: int = -1
+        self._prefetching: bool = False
+        self._prefetched_block: Optional[CuratedBlock] = None
+        self._prefetch_retry_after: float = 0.0
+        self._auto_advance_triggered_gen: int = -1
+
+        self._monitor_thread: Optional[threading.Thread] = None
+        self._running: bool = False
+
+        # Precargador en RAM (~10 s) de la siguiente pista (0 escritura en disco)
+        self._stream_bridge = InMemoryStreamBridge()
+        self._preloader = NextTrackPreloader(
+            stream_resolver=self.tidal.get_track_stream,
+            quality_getter=lambda: str(getattr(self.tidal, "preferred_quality_name", "HI_RES_LOSSLESS")),
+        )
+
+    # ------------------------------------------------------------------
+    # Propiedades y configuración en vivo
+    # ------------------------------------------------------------------
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            return self._state
+
+    @property
+    def vibe_locked(self) -> bool:
+        with self._lock:
+            return self._vibe_locked
+
+    @property
+    def tracks_per_block(self) -> int:
+        with self._lock:
+            return self._tracks_per_block
+
+    def set_tracks_per_block(self, count: int) -> int:
+        clamped = max(3, min(8, int(count)))
+        with self._lock:
+            self._tracks_per_block = clamped
+        return clamped
+
+    @property
+    def auto_dj(self) -> bool:
+        with self._lock:
+            return self._auto_dj
+
+    def set_auto_dj(self, enabled: bool) -> bool:
+        """Activa o desactiva el modo DJ AI (OFF = Modo Reproductor Puro sin IA ni voz)."""
+        target = bool(enabled)
+        if target and self.brain is None:
+            self._set_state("error", "Falta GEMINI_API_KEY en .env para activar AUTO DJ")
+            return False
+        with self._lock:
+            self._auto_dj = target
+        if not target:
+            self.voice.stop_speaking()
+            self.invalidate_prefetch()
+            self._set_state(
+                "playing" if self.audio.is_playing else "idle",
+                "Modo Reproductor Puro (sin DJ AI)",
+            )
+        else:
+            self._set_state(
+                "playing" if self.audio.is_playing else "idle",
+                "AUTO DJ activado",
+            )
+        if self.on_auto_dj_change is not None:
+            try:
+                self.on_auto_dj_change(target)
+            except Exception:
+                pass
+        return target
+
+    def toggle_auto_dj(self) -> bool:
+        return self.set_auto_dj(not self.auto_dj)
+
+    def toggle_vibe_lock(self) -> bool:
+        with self._lock:
+            self._vibe_locked = not self._vibe_locked
+            locked = self._vibe_locked
+        self.invalidate_prefetch()
+        msg = "Vibe FIJADA (LOCK activo)" if locked else "Vibe libre (LOCK desactivado)"
+        self._set_state(self._state, msg)
+        return locked
+
+    def set_audio_quality(self, quality_name: str, *, reload_current: bool = True) -> str:
+        """Cambia la calidad de audio de TIDAL en caliente sin cortar la sesión.
+
+        Si `reload_current=True` y hay una pista activa, recarga el stream con la nueva
+        calidad conservando el segundo exacto de reproducción y el estado play/pausa.
+        """
+        resolved = self.tidal.set_preferred_quality(quality_name, persist=True)
+        short_map = {
+            "HI_RES_LOSSLESS": "MAX (Hi-Res)",
+            "LOSSLESS": "CD (Lossless)",
+            "HIGH": "ALTA (320k)",
+            "LOW": "BAJA (96k)",
+        }
+        nice_name = short_map.get(resolved, resolved)
+
+        with self._lock:
+            block = self._current_block
+            idx = self._current_index
+            cur_stream = self._current_stream
+
+        self.clear_preload_cache()
+        st = self.audio.get_status()
+        if not reload_current or cur_stream is None or st["idle"]:
+            self._set_state(self._state, f"Calidad {nice_name} · Próxima pista")
+            return resolved
+
+        if not self._transition_lock.acquire(timeout=3.0):
+            self._set_state(self._state, f"Calidad {nice_name} · Próxima pista")
+            return resolved
+        try:
+            pos = max(0.0, float(st["position"]))
+            was_paused = bool(st["paused"])
+            track_id = cur_stream.metadata.track_id
+            prev_state = "paused" if was_paused else "playing"
+
+            self._set_state(prev_state, f"Cambiando stream a {nice_name}...")
+            new_stream = self.tidal.get_track_stream(track_id)
+
+            with self._lock:
+                self._current_stream = new_stream
+
+            self.audio.play_music(
+                new_stream.url,
+                is_dash=new_stream.is_dash,
+                manifest_xml=new_stream.manifest_xml,
+                start_seconds=pos,
+                start_paused=was_paused,
+            )
+
+            if block is not None and 0 <= idx < len(block.tracks):
+                self._emit_block_and_track(block, new_stream, idx)
+            elif self.on_track_change is not None:
+                try:
+                    self.on_track_change(new_stream, max(0, idx), 1)
+                except Exception:
+                    pass
+
+            self._set_state(prev_state, f"Calidad {nice_name} aplicada")
+            self._schedule_next_track_preload()
+        except Exception as exc:
+            logger.warning("No se pudo recargar la pista en %s: %s", resolved, exc)
+            self._set_state(self._state, f"Calidad {nice_name} · Se aplicará en la próxima")
+        finally:
+            self._transition_lock.release()
+        return resolved
+
+    @property
+    def current_block(self) -> Optional[CuratedBlock]:
+        with self._lock:
+            return self._current_block
+
+    @property
+    def current_index(self) -> int:
+        with self._lock:
+            return self._current_index
+
+    def get_playback_snapshot(self) -> dict[str, Any]:
+        """Lectura unificada de estado (`is_playing, volume, track`)."""
+        st = self.audio.get_status()
+        with self._lock:
+            stream = self._current_stream
+        track_dict: Optional[dict[str, Any]] = None
+        if stream is not None:
+            m = stream.metadata
+            track_dict = {
+                "id": str(m.track_id),
+                "name": m.title,
+                "artist": m.artist,
+                "album": m.album,
+                "cover": m.cover_url,
+                "duration_ms": int((st["duration"] or m.duration) * 1000),
+                "progress_ms": int(st["position"] * 1000),
+            }
+        return {
+            "is_playing": not st["idle"] and not st["paused"],
+            "volume": st["base_volume"],
+            "voice_volume": st["voice_volume"],
+            "track": track_dict,
+        }
+
+    # ------------------------------------------------------------------
+    # Ciclo de vida del monitor continuo (~2.5 s)
+    # ------------------------------------------------------------------
+
+    def start_monitor(self) -> None:
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            self._stop_event.clear()
+
+        self.audio.register_track_end_callback(self._on_audio_eof)
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop,
+            name="TidalFast-SessionMonitor",
+            daemon=True,
+        )
+        self._monitor_thread.start()
+
+    def shutdown(self, *, transition_timeout: float = 1.5) -> None:
+        with self._lock:
+            self._running = False
+            self._stop_event.set()
+            self._play_request_seq += 1
+        self.audio.unregister_track_end_callback(self._on_audio_eof)
+        self.voice.stop_speaking()
+        self._preloader.close()
+        self._stream_bridge.close()
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            self._monitor_thread.join(timeout=2.0)
+        self._monitor_thread = None
+        if self._transition_lock.acquire(timeout=max(0.1, float(transition_timeout))):
+            self._transition_lock.release()
+
+    # ------------------------------------------------------------------
+    # Acciones principales de sesión (protegidas con `_transition_lock`)
+    # ------------------------------------------------------------------
+
+    def start_dj(self) -> None:
+        """Inicia una nueva sesión AI DJ (saludo acorde a la franja horaria)."""
+        if self.brain is None:
+            self._set_state("error", "Configura GEMINI_API_KEY en .env o usa 🔍 EXP sin DJ")
+            return
+        if not self.auto_dj:
+            self.set_auto_dj(True)
+        self.start_monitor()
+        with self._lock:
+            self._active_prompt = ""
+            self._manual_seed_context = ""
+        self.invalidate_prefetch()
+        self._run_block_transition(mode="inicio")
+
+    def change_vibe(self) -> None:
+        """Cambia radicalmente de vibra (o renueva dentro de la misma si LOCK está activo)."""
+        if self.brain is None:
+            self._set_state("error", "Configura GEMINI_API_KEY en .env o usa 🔍 EXP sin DJ")
+            return
+        if not self.auto_dj:
+            self.set_auto_dj(True)
+        self.start_monitor()
+        self.voice.stop_speaking()
+
+        # Detectar si el usuario rechaza la vibra actual (< 75 s desde el inicio del set)
+        with self._lock:
+            block = self._current_block
+            locked = self._vibe_locked
+        if block is not None and not locked:
+            elapsed = time.time() - block.started_at
+            if elapsed < REJECTED_VIBE_WINDOW_SECONDS:
+                self.memory.record_rejected_vibe(block.vibe_tag, block.pillar)
+                self._emit_stats()
+
+        if not locked:
+            with self._lock:
+                self._active_prompt = ""
+                self._manual_seed_context = ""
+
+        self.invalidate_prefetch()
+        target_mode = "vibe_fijada" if locked else "cambiar_vibe"
+        self._run_block_transition(mode=target_mode)
+
+    def submit_prompt(self, prompt: str) -> None:
+        """Atiende un pedido libre del usuario al 100% y continúa en esa línea."""
+        cleaned = prompt.strip()
+        if not cleaned:
+            return
+        if self.brain is None:
+            self._set_state("error", "Configura GEMINI_API_KEY en .env para pedidos por texto")
+            return
+        if not self.auto_dj:
+            self.set_auto_dj(True)
+        self.start_monitor()
+        self.voice.stop_speaking()
+        with self._lock:
+            self._active_prompt = cleaned
+            self._manual_seed_context = ""
+        self.invalidate_prefetch()
+        self._run_block_transition(mode="pedido_manual", user_prompt=cleaned)
+
+    def stop_session(self) -> None:
+        """Detiene música, corta voz al instante y vuelve a estado `idle`."""
+        self.voice.stop_speaking()
+        self.invalidate_prefetch()
+        self.clear_preload_cache()
+        try:
+            self.audio.stop_music()
+        except Exception:
+            pass
+        with self._lock:
+            self._play_request_seq += 1
+            self._block_generation += 1
+            self._current_block = None
+            self._current_index = -1
+            self._current_stream = None
+            self._active_prompt = ""
+            self._manual_seed_context = ""
+        self._set_state("idle", "Sesión detenida · Presiona START DJ")
+
+    def pause_playback(self) -> None:
+        """Pausa la reproducción sincronizando el estado de la sesión."""
+        st = self.audio.get_status()
+        if not st["idle"] and not st["paused"]:
+            self.audio.pause()
+            self._set_state("paused", "En pausa")
+
+    def resume_playback(self) -> None:
+        """Reanuda la reproducción sincronizando el estado de la sesión."""
+        st = self.audio.get_status()
+        if st["idle"]:
+            with self._lock:
+                block = self._current_block
+                idx = self._current_index
+                auto_dj = self._auto_dj
+            if block is None:
+                if auto_dj:
+                    self.start_dj()
+                else:
+                    self._set_state("idle", "Elige una canción, álbum o playlist para reproducir")
+            elif 0 <= idx < len(block.tracks):
+                self._play_index_in_current_block(idx)
+            return
+        if st["paused"]:
+            self.audio.resume()
+            with self._lock:
+                block = self._current_block
+            tag = block.vibe_tag if block else "PLAYING"
+            self._set_state("playing", f"Sonando · {tag}")
+
+    def play_pause(self) -> None:
+        st = self.audio.get_status()
+        if st["idle"]:
+            with self._lock:
+                block = self._current_block
+                idx = self._current_index
+                auto_dj = self._auto_dj
+            if block is None:
+                if auto_dj:
+                    self.start_dj()
+                else:
+                    self._set_state("idle", "Elige una canción, álbum o playlist para reproducir")
+            elif 0 <= idx < len(block.tracks):
+                self._play_index_in_current_block(idx)
+            return
+        paused = self.audio.toggle_pause()
+        if paused:
+            self._set_state("paused", "En pausa")
+        else:
+            with self._lock:
+                block = self._current_block
+            tag = block.vibe_tag if block else "PLAYING"
+            self._set_state("playing", f"Sonando · {tag}")
+
+    def next_track(self, *, is_dislike: bool = False) -> None:
+        """Avanza al siguiente tema del bloque o al siguiente bloque si era el último."""
+        self.voice.stop_speaking()
+        self._evaluate_manual_skip(is_dislike=is_dislike)
+
+        with self._lock:
+            block = self._current_block
+            idx = self._current_index
+
+        if block is None:
+            if self.auto_dj:
+                self.start_dj()
+            return
+
+        if idx + 1 < len(block.tracks):
+            self._play_index_in_current_block(idx + 1)
+        elif not self.auto_dj:
+            # En Modo Reproductor Puro (sin DJ), vuelve al primer tema de la playlist cargada
+            if block.tracks:
+                self._play_index_in_current_block(0)
+        else:
+            next_mode = "vibe_fijada" if self.vibe_locked else "continuidad"
+            self._run_block_transition(mode=next_mode, use_prefetch=True)
+
+    def prev_track(self) -> None:
+        """Vuelve al inicio del tema (>4 s) o al tema anterior del bloque."""
+        st = self.audio.get_status()
+        if st["position"] > 4.0:
+            self.audio.seek(0.0)
+            return
+        with self._lock:
+            block = self._current_block
+            idx = self._current_index
+        if block is not None and idx > 0:
+            self.voice.stop_speaking()
+            self._play_index_in_current_block(idx - 1)
+
+    def jump_to_block_index(self, index: int) -> None:
+        """Salta directamente a la pista `index` de la playlist del bloque actual."""
+        with self._lock:
+            block = self._current_block
+        if block is None or not 0 <= index < len(block.tracks):
+            return
+        self.voice.stop_speaking()
+        self._play_index_in_current_block(index)
+
+    # ------------------------------------------------------------------
+    # Feedback explícito (♥ +XP y ✖ NOPE) e intervención en vivo
+    # ------------------------------------------------------------------
+
+    def like_current_track(self) -> None:
+        with self._lock:
+            stream = self._current_stream
+            block = self._current_block
+        if stream is None:
+            return
+        meta = stream.metadata
+        self.memory.record_like(
+            meta.track_id,
+            meta.title,
+            meta.artist,
+            vibe_tag=block.vibe_tag if block else "",
+            pillar=block.pillar if block else "",
+        )
+        self._emit_stats()
+        self._set_state(self._state, f"♥ +30 XP · {meta.artist} — {meta.title}")
+
+    def dislike_current_track(self) -> None:
+        with self._lock:
+            stream = self._current_stream
+            block = self._current_block
+        if stream is None:
+            return
+        meta = stream.metadata
+        self.memory.record_dislike(
+            meta.track_id,
+            meta.title,
+            meta.artist,
+            vibe_tag=block.vibe_tag if block else "",
+            pillar=block.pillar if block else "",
+        )
+        self.invalidate_prefetch()
+        self._emit_stats()
+        self._set_state(self._state, f"✖ NOPE (+10 XP) · Saltando {meta.artist}...")
+        self.next_track(is_dislike=True)
+
+    def speak_now(self) -> None:
+        """Intervención espontánea inmediata ('Hablar ahora' / tecla D)."""
+        if self.brain is None:
+            self._set_state("error", "Falta GEMINI_API_KEY en .env para la voz del DJ")
+            return
+        with self._lock:
+            stream = self._current_stream
+            block = self._current_block
+            prompt = self._active_prompt or self._manual_seed_context
+        cur_label = (
+            f"{stream.metadata.artist} - {stream.metadata.title}" if stream is not None else ""
+        )
+        vibe_title = block.vibe_title if block is not None else "Sesión TidalFast"
+        self._set_state("thinking", f"{self.voice.short_dj_name} preparando comentario...")
+        try:
+            script = self.brain.generate_live_intervention(
+                current_track=cur_label,
+                vibe_title=vibe_title,
+                user_prompt=prompt,
+                voice_name=self.voice.voice_name,
+            )
+            self._emit_script(script)
+            mp3_path = self.voice.synthesize(script)
+            self._set_state("speaking", f"{self.voice.short_dj_name} al aire...")
+            self.voice.speak_file(mp3_path, force=True)
+            tag = block.vibe_tag if block else "LIVE"
+            self._set_state("playing" if self.audio.is_playing else "idle", f"En cabina · {tag}")
+        except Exception as exc:
+            logger.error("Error en speak_now: %s", exc)
+            self._set_state("error", f"Error voz: {exc}")
+
+    def play_manual_track(
+        self,
+        track: TrackMetadata,
+        *,
+        playlist_tracks: Optional[list[TrackMetadata]] = None,
+        source_title: str = "Explorador",
+    ) -> None:
+        """Reproduce una pista (y carga toda su lista/álbum/favoritos en la PLAYLIST)."""
+        self.start_monitor()
+        self.voice.stop_speaking()
+        with self._lock:
+            self._play_request_seq += 1
+            req_seq = self._play_request_seq
+        self.clear_preload_cache()
+        self._set_state("thinking", f"Cargando {track.artist} — {track.title}...")
+        stream_info = self.tidal.get_track_stream(track.track_id)
+
+        queue_tracks = list(playlist_tracks) if playlist_tracks else [stream_info.metadata]
+        start_idx = 0
+        for i, item in enumerate(queue_tracks):
+            if item.track_id == track.track_id:
+                queue_tracks[i] = stream_info.metadata
+                start_idx = i
+                break
+        else:
+            queue_tracks.insert(0, stream_info.metadata)
+            start_idx = 0
+
+        pure_mode = not self.auto_dj
+        tag = "PLAYER" if pure_mode else "EXPLORAR"
+        script_msg = (
+            f"Modo Reproductor Puro: {source_title} ({len(queue_tracks)} temas)."
+            if pure_mode
+            else f"Reproduciendo {source_title} ({len(queue_tracks)} temas) · {self.voice.short_dj_name} lista."
+        )
+        manual_block = CuratedBlock(
+            vibe_title=source_title,
+            vibe_tag=tag,
+            pillar="pedido_usuario",
+            script=script_msg,
+            tracks=queue_tracks,
+            voice_path=None,
+            mode="pedido_manual",
+        )
+        seed_labels = [f"{track.artist} - {track.title}"]
+        seen_seed_artists = {primary_artist_name(track.artist).lower()}
+        for item in queue_tracks[start_idx + 1 :] + queue_tracks[:start_idx]:
+            if len(seed_labels) >= 4:
+                break
+            p_art = primary_artist_name(item.artist).lower()
+            if p_art and p_art not in seen_seed_artists:
+                seen_seed_artists.add(p_art)
+                seed_labels.append(f"{item.artist} - {item.title}")
+
+        with self._lock:
+            if self._stop_event.is_set() or self._play_request_seq != req_seq:
+                return
+            self._current_block = manual_block
+            self._current_index = start_idx
+            self._current_stream = stream_info
+            self._track_completed_credited = False
+            self._skips_in_block = 0
+            self._block_generation += 1
+            self._prefetched_block = None
+            self._prefetched_for_gen = -1
+            self._prefetch_retry_after = 0.0
+            self._auto_advance_triggered_gen = -1
+            self._active_prompt = ""
+            self._manual_seed_context = (
+                "Mantener estrictamente el mismo género, subgénero y estética musical de: "
+                + ", ".join(seed_labels)
+            )
+
+        self.audio.play_music(
+            stream_info.url,
+            is_dash=stream_info.is_dash,
+            manifest_xml=stream_info.manifest_xml,
+        )
+        self.memory.record_track_played(track.track_id, track.title, track.artist)
+        self._emit_block_and_track(manual_block, stream_info, start_idx)
+        self._emit_script(manual_block.script)
+        self._set_state("playing", f"Sonando · {source_title}")
+        self._schedule_next_track_preload()
+
+    # ------------------------------------------------------------------
+    # Precarga en RAM de la siguiente pista (0 escritura en disco)
+    # ------------------------------------------------------------------
+
+    def get_preload_stats(self) -> dict[str, Any]:
+        """Devuelve estado y bytes en RAM del buffer de precarga de la siguiente pista."""
+        return self._preloader.get_stats()
+
+    def clear_preload_cache(self) -> int:
+        """Cancela cualquier precarga en curso y libera inmediatamente el buffer RAM."""
+        self._stream_bridge.clear_active()
+        return self._preloader.cancel_and_clear()
+
+    def _peek_next_track_unlocked(self) -> Optional[TrackMetadata]:
+        """Identifica la próxima pista a reproducir sin mutar la cola."""
+        block = self._current_block
+        idx = self._current_index
+        if block is None or not block.tracks:
+            return None
+        if 0 <= idx + 1 < len(block.tracks):
+            return block.tracks[idx + 1]
+        if not self._auto_dj and len(block.tracks) > 1:
+            return block.tracks[0]
+        if self._prefetched_block is not None and self._prefetched_block.tracks:
+            return self._prefetched_block.tracks[0]
+        return None
+
+    def _schedule_next_track_preload(self) -> None:
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            next_track = self._peek_next_track_unlocked()
+        self._preloader.schedule(next_track)
+
+    def _resolve_and_play_track(self, track_id: int) -> StreamInfo:
+        """Reproduce usando el buffer RAM precargado si coincide, o fallback a streaming normal."""
+        quality = str(getattr(self.tidal, "preferred_quality_name", ""))
+        preloaded = self._preloader.consume(track_id, quality=quality)
+        if preloaded is not None:
+            try:
+                if preloaded.buffer and not preloaded.stream_info.is_dash:
+                    loopback_url = self._stream_bridge.register(preloaded)
+                    self.audio.play_music(loopback_url, is_dash=False, manifest_xml=None)
+                    return preloaded.stream_info
+                self._stream_bridge.clear_active()
+                self.audio.play_music(
+                    preloaded.stream_info.url,
+                    is_dash=preloaded.stream_info.is_dash,
+                    manifest_xml=preloaded.stream_info.manifest_xml,
+                )
+                return preloaded.stream_info
+            except Exception as exc:
+                logger.debug("Fallback a streaming normal tras aviso en buffer RAM: %s", exc)
+                self._stream_bridge.clear_active()
+
+        self._stream_bridge.clear_active()
+        stream_info = self.tidal.get_track_stream(track_id)
+        self.audio.play_music(
+            stream_info.url,
+            is_dash=stream_info.is_dash,
+            manifest_xml=stream_info.manifest_xml,
+        )
+        return stream_info
+
+    # ------------------------------------------------------------------
+    # Generación de bloques, prefetch y resolución 3-pasadas
+    # ------------------------------------------------------------------
+
+    def invalidate_prefetch(self) -> None:
+        with self._lock:
+            self._prefetched_block = None
+            self._prefetched_for_gen = -1
+            self._prefetch_retry_after = 0.0
+        self._preloader.cancel_and_clear()
+
+    def _ensure_taste_profile(self, *, force: bool = False) -> dict[str, list[str]]:
+        now_mono = time.monotonic()
+        with self._lock:
+            elapsed = now_mono - self._last_profile_refresh_mono
+            need_refresh = (
+                force
+                or not self._taste_profile
+                or (
+                    self._sets_since_profile_refresh >= PROFILE_REFRESH_EVERY_SETS
+                    and elapsed >= PROFILE_REFRESH_MIN_TTL_SECONDS
+                )
+            )
+        if need_refresh:
+            try:
+                profile = self.tidal.get_taste_profile()
+                with self._lock:
+                    self._taste_profile = profile
+                    self._sets_since_profile_refresh = 0
+                    self._last_profile_refresh_mono = time.monotonic()
+                logger.info(
+                    "Perfil musical TIDAL refrescado (%d artistas, %d tracks, %d etiquetas).",
+                    len(profile.get("artists", [])),
+                    len(profile.get("tracks", [])),
+                    len(profile.get("genres", [])),
+                )
+            except Exception as exc:
+                logger.warning("No se pudo refrescar perfil musical: %s", exc)
+        with self._lock:
+            return dict(self._taste_profile)
+
+    def _build_curated_block(self, *, mode: str, user_prompt: str = "") -> CuratedBlock:
+        """Construye un bloque completo: perfil -> Gemini -> TIDAL 3-pasadas + Edge TTS en paralelo."""
+        if self.brain is None:
+            raise RuntimeError("DJBrain no inicializado (falta GEMINI_API_KEY).")
+        profile = self._ensure_taste_profile()
+
+        with self._lock:
+            cur_block = self._current_block
+            cur_stream = self._current_stream
+            tracks_count = self._tracks_per_block
+            effective_prompt = user_prompt or self._active_prompt
+            manual_seed = "" if effective_prompt else self._manual_seed_context
+
+        block_artists = (
+            [primary_artist_name(t.artist) for t in cur_block.tracks] if cur_block else []
+        )
+        block_track_ids = [t.track_id for t in cur_block.tracks] if cur_block else []
+        block_track_pairs = [(t.artist, t.title) for t in cur_block.tracks] if cur_block else []
+        block_track_labels = [f"{t.artist} - {t.title}" for t in cur_block.tracks] if cur_block else []
+
+        recent_artists_set = self.memory.get_recent_artists(extra_block_artists=block_artists)
+        recent_artists_ordered = self.memory.get_recent_artists_ordered(
+            extra_block_artists=block_artists,
+            limit=55,
+        )
+        excluded_ids = self.memory.get_excluded_track_ids(extra_ids=block_track_ids)
+        excluded_keys = self.memory.get_excluded_track_keys(extra_tracks=block_track_pairs)
+
+        taste_sample = self.tidal.sample_taste_profile(
+            profile,
+            is_vibe_change=(mode == "cambiar_vibe"),
+            recent_artists=recent_artists_set,
+            excluded_track_keys=excluded_keys,
+        )
+
+        cur_label = (
+            f"{cur_stream.metadata.artist} - {cur_stream.metadata.title}"
+            if cur_stream is not None
+            else ""
+        )
+
+        plan, pillar = self.brain.generate_block(
+            mode=mode,
+            taste_sample=taste_sample,
+            tracks_count=tracks_count,
+            user_prompt=effective_prompt,
+            manual_seed_context=manual_seed,
+            locked_vibe_title=cur_block.vibe_title if cur_block else "",
+            locked_vibe_tag=cur_block.vibe_tag if cur_block else "",
+            locked_genre_family=cur_block.genre_family if cur_block else "",
+            current_block_tracks=block_track_labels[:8],
+            blocked_artists=recent_artists_ordered,
+            extra_played_labels=block_track_labels,
+            current_track_label=cur_label,
+            voice_name=self.voice.voice_name,
+        )
+
+        candidate_pairs = [(c.artist, c.title) for c in plan.tracks]
+
+        # Resolución 3-pasadas en TIDAL y síntesis Edge TTS EN PARALELO
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="TidalFast-Block") as pool:
+            tracks_future = pool.submit(
+                self.tidal.resolve_block_tracks,
+                candidate_pairs,
+                target_count=tracks_count,
+                excluded_track_ids=excluded_ids,
+                excluded_track_keys=excluded_keys,
+                recent_artists=recent_artists_set,
+            )
+            voice_future = pool.submit(self.voice.synthesize, plan.script)
+
+            resolved_tracks = tracks_future.result()
+            voice_path: Optional[Path] = None
+            try:
+                voice_path = voice_future.result()
+            except Exception as exc:
+                logger.warning("Error sintetizando voz del bloque (%s); continuará solo música.", exc)
+                self._set_state("playing", f"Aviso voz TTS: {exc}")
+
+        if not resolved_tracks:
+            raise RuntimeError("No se pudieron resolver canciones válidas en TIDAL para este bloque.")
+
+        return CuratedBlock(
+            vibe_title=plan.vibe_title,
+            vibe_tag=plan.vibe_tag,
+            pillar=pillar,
+            script=plan.script,
+            tracks=resolved_tracks,
+            voice_path=voice_path,
+            mode=mode,
+            genre_family=plan.genre_family,
+        )
+
+    def _run_block_transition(
+        self,
+        *,
+        mode: str,
+        user_prompt: str = "",
+        use_prefetch: bool = False,
+    ) -> bool:
+        if not self._transition_lock.acquire(blocking=False):
+            logger.debug("Transición ignorada porque ya hay otra en curso.")
+            return False
+        try:
+            with self._lock:
+                self._play_request_seq += 1
+                req_seq = self._play_request_seq
+
+            block: Optional[CuratedBlock] = None
+            if use_prefetch:
+                with self._lock:
+                    block = self._prefetched_block
+                    self._prefetched_block = None
+                if block is None and not self._prefetch_done.is_set():
+                    self._set_state("thinking", "Finalizando mezcla precargada...")
+                    self._prefetch_done.wait(timeout=25.0)
+                    with self._lock:
+                        block = self._prefetched_block
+                        self._prefetched_block = None
+
+            if block is None:
+                self._set_state("thinking", f"{self.voice.short_dj_name} curando bloque ({mode})...")
+                block = self._build_curated_block(mode=mode, user_prompt=user_prompt)
+
+            with self._lock:
+                if self._stop_event.is_set() or self._play_request_seq != req_seq:
+                    logger.debug(
+                        "Transición abortada por stop o nueva solicitud (req_seq=%d).",
+                        req_seq,
+                    )
+                    return False
+
+            block.started_at = time.time()
+            self._activate_block(block)
+            return True
+        except Exception as exc:
+            logger.error("Error en transición de bloque (%s): %s", mode, exc)
+            self._set_state("error", f"Error DJ: {exc}")
+            return False
+        finally:
+            self._transition_lock.release()
+
+    def _activate_block(self, block: CuratedBlock) -> None:
+        with self._lock:
+            self._block_generation += 1
+            self._play_request_seq += 1
+            gen = self._block_generation
+            seq = self._play_request_seq
+
+        # Iniciar el primer tema reproducible del bloque (con fallback si alguno falla en TIDAL o audio)
+        stream_info: Optional[StreamInfo] = None
+        start_idx = 0
+        for idx, candidate in enumerate(block.tracks):
+            with self._lock:
+                if self._stop_event.is_set() or self._block_generation != gen or self._play_request_seq != seq:
+                    return
+            try:
+                cand_stream = self._resolve_and_play_track(candidate.track_id)
+                with self._lock:
+                    if self._stop_event.is_set() or self._block_generation != gen or self._play_request_seq != seq:
+                        return
+                stream_info = cand_stream
+                start_idx = idx
+                break
+            except Exception as exc:
+                logger.warning("Saltando pista no reproducible '%s': %s", candidate.title, exc)
+
+        if stream_info is None:
+            raise RuntimeError("Ninguna pista del bloque devolvió un stream reproducible en TIDAL.")
+
+        first_track = block.tracks[start_idx]
+        with self._lock:
+            if self._stop_event.is_set() or self._block_generation != gen or self._play_request_seq != seq:
+                return
+            self._current_block = block
+            self._current_index = start_idx
+            self._current_stream = stream_info
+            self._track_completed_credited = False
+            self._skips_in_block = 0
+            self._prefetched_block = None
+            self._prefetched_for_gen = -1
+            self._prefetch_retry_after = 0.0
+            self._auto_advance_triggered_gen = -1
+            self._sets_since_profile_refresh += 1
+
+        self.memory.record_set_started(
+            vibe_title=block.vibe_title,
+            vibe_tag=block.vibe_tag,
+            pillar=block.pillar,
+        )
+        self.memory.record_track_played(first_track.track_id, first_track.title, first_track.artist)
+        self._emit_stats()
+        self._emit_script(block.script)
+        self._emit_block_and_track(block, stream_info, start_idx)
+        self._schedule_next_track_preload()
+
+        if block.voice_path is not None and not self.voice.muted:
+            threading.Thread(
+                target=self._speak_block_intro,
+                args=(block.voice_path, block.vibe_tag, gen, seq),
+                name="TidalFast-BlockIntroVoice",
+                daemon=True,
+            ).start()
+        else:
+            self._set_state("playing", f"{block.vibe_title} · {block.vibe_tag}")
+
+    def _speak_block_intro(
+        self,
+        voice_path: Path,
+        vibe_tag: str,
+        expected_gen: int,
+        expected_seq: int,
+    ) -> None:
+        if self._stop_event.wait(0.45):
+            return
+        with self._lock:
+            if self._block_generation != expected_gen or self._play_request_seq != expected_seq:
+                return
+        if self.voice.muted:
+            return
+        self._set_state("speaking", f"{self.voice.short_dj_name} presentando · {vibe_tag}")
+        try:
+            self.voice.speak_file(voice_path)
+        except Exception as exc:
+            logger.warning("Error reproduciendo voz de intro: %s", exc)
+            self._set_state("error", f"Error voz: {exc}")
+            return
+        with self._lock:
+            still_current = (
+                self._block_generation == expected_gen
+                and self._play_request_seq == expected_seq
+            )
+        if not self._stop_event.is_set() and still_current and self.audio.is_playing:
+            self._set_state("playing", f"Sonando · {vibe_tag}")
+
+    def _play_index_in_current_block(self, index: int) -> None:
+        with self._lock:
+            block = self._current_block
+            if block is None or not 0 <= index < len(block.tracks):
+                return
+            expected_gen = self._block_generation
+            self._play_request_seq += 1
+            req_seq = self._play_request_seq
+
+        for cur_idx in range(index, len(block.tracks)):
+            with self._lock:
+                if (
+                    self._stop_event.is_set()
+                    or self._play_request_seq != req_seq
+                    or self._block_generation != expected_gen
+                ):
+                    return
+            track = block.tracks[cur_idx]
+            self._set_state("thinking", f"Cargando {track.artist} — {track.title}...")
+            try:
+                stream_info = self._resolve_and_play_track(track.track_id)
+                with self._lock:
+                    if (
+                        self._stop_event.is_set()
+                        or self._play_request_seq != req_seq
+                        or self._block_generation != expected_gen
+                    ):
+                        return
+            except Exception as exc:
+                logger.error("Fallo cargando o reproduciendo pista %s: %s", track.title, exc)
+                continue
+
+            with self._lock:
+                if (
+                    self._stop_event.is_set()
+                    or self._play_request_seq != req_seq
+                    or self._block_generation != expected_gen
+                ):
+                    return
+                self._current_index = cur_idx
+                self._current_stream = stream_info
+                self._track_completed_credited = False
+
+            self.memory.record_track_played(track.track_id, track.title, track.artist)
+            self._emit_block_and_track(block, stream_info, cur_idx)
+            self._set_state("playing", f"Sonando · {block.vibe_tag}")
+            self._schedule_next_track_preload()
+            return
+
+        with self._lock:
+            still_current = (
+                not self._stop_event.is_set()
+                and self._play_request_seq == req_seq
+                and self._block_generation == expected_gen
+            )
+        if still_current:
+            self._set_state("error", "No se pudo reproducir ninguna pista restante del bloque")
+
+    # ------------------------------------------------------------------
+    # Monitor continuo (~2.5 s), skips tempranos, ≥72% y Prefetch
+    # ------------------------------------------------------------------
+
+    def _evaluate_manual_skip(self, *, is_dislike: bool = False) -> None:
+        with self._lock:
+            stream = self._current_stream
+            block = self._current_block
+            already_completed = self._track_completed_credited
+        if stream is None:
+            return
+        st = self.audio.get_status()
+        pos = float(st["position"] or 0.0)
+
+        if not is_dislike and not already_completed and 0.5 < pos < EARLY_SKIP_SECONDS:
+            meta = stream.metadata
+            self.memory.record_early_skip(
+                meta.track_id,
+                meta.title,
+                meta.artist,
+                vibe_tag=block.vibe_tag if block else "",
+                pillar=block.pillar if block else "",
+            )
+            self._emit_stats()
+
+        with self._lock:
+            self._skips_in_block += 1
+            if self._skips_in_block >= 2:
+                self._prefetched_block = None
+                self._prefetched_for_gen = -1
+
+    def _monitor_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._monitor_tick()
+            except Exception as exc:
+                logger.error("Error en monitor de sesión: %s", exc)
+            self._stop_event.wait(MONITOR_INTERVAL_SECONDS)
+
+    def _monitor_tick(self) -> None:
+        with self._lock:
+            block = self._current_block
+            idx = self._current_index
+            stream = self._current_stream
+            gen = self._block_generation
+            completed = self._track_completed_credited
+
+        if block is None or stream is None or not self.audio.is_playing:
+            return
+
+        st = self.audio.get_status()
+        pos = float(st["position"] or 0.0)
+        dur = float(st["duration"] or stream.metadata.duration or 0.0)
+
+        # 1. Detectar escucha completada (≥72% de duración)
+        if not completed and dur >= 20.0 and (pos / dur) >= COMPLETION_RATIO_THRESHOLD:
+            with self._lock:
+                self._track_completed_credited = True
+            meta = stream.metadata
+            self.memory.record_track_completed(
+                meta.track_id,
+                meta.title,
+                meta.artist,
+                vibe_tag=block.vibe_tag,
+                pillar=block.pillar,
+            )
+            self._emit_stats()
+            logger.info("Tema completado (>=72%%): %s - %s (+15 XP)", meta.artist, meta.title)
+
+        # En Modo Reproductor Puro (AUTO DJ OFF), nunca invocamos a Gemini ni precargamos bloques IA
+        if not self.auto_dj or self.brain is None:
+            return
+
+        # 2. Prefetch en segundo plano al llegar a las últimas 2 canciones del bloque
+        remaining_tracks_in_block = len(block.tracks) - idx
+        if remaining_tracks_in_block <= 2:
+            self._maybe_start_prefetch(gen)
+
+    def _maybe_start_prefetch(self, expected_gen: int) -> None:
+        now_mono = time.monotonic()
+        with self._lock:
+            if (
+                self._prefetching
+                or self._prefetched_for_gen == expected_gen
+                or self._prefetched_block is not None
+                or now_mono < self._prefetch_retry_after
+            ):
+                return
+            self._prefetching = True
+            self._prefetch_done.clear()
+
+        next_mode = "vibe_fijada" if self.vibe_locked else "continuidad"
+        logger.info("Iniciando prefetch del siguiente bloque (gen=%d, mode=%s)...", expected_gen, next_mode)
+
+        def _worker() -> None:
+            try:
+                prefetched = self._build_curated_block(mode=next_mode)
+                with self._lock:
+                    if self._block_generation == expected_gen:
+                        self._prefetched_block = prefetched
+                        self._prefetched_for_gen = expected_gen
+                        self._prefetch_retry_after = 0.0
+                        logger.info(
+                            "Prefetch listo: '%s' (%d pistas)",
+                            prefetched.vibe_title,
+                            len(prefetched.tracks),
+                        )
+            except Exception as exc:
+                logger.warning("Fallo en prefetch del siguiente bloque: %s", exc)
+                with self._lock:
+                    if self._block_generation == expected_gen:
+                        self._prefetch_retry_after = time.monotonic() + 20.0
+            finally:
+                with self._lock:
+                    self._prefetching = False
+                self._prefetch_done.set()
+
+        threading.Thread(target=_worker, name=f"TidalFast-Prefetch-{expected_gen}", daemon=True).start()
+
+    def _on_audio_eof(self) -> None:
+        """Maneja el fin natural (EOF) de cada pista dentro del bloque o al terminar el último tema."""
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            block = self._current_block
+            idx = self._current_index
+            gen = self._block_generation
+            already_triggered = self._auto_advance_triggered_gen == gen
+
+        if block is None:
+            return
+
+        if idx + 1 < len(block.tracks):
+            self._play_index_in_current_block(idx + 1)
+        elif not self.auto_dj or self.brain is None:
+            self._set_state("idle", "Fin de la lista · Elige otra en 🔍 EXP o activa AUTO DJ")
+        elif not already_triggered:
+            with self._lock:
+                self._auto_advance_triggered_gen = gen
+            next_mode = "vibe_fijada" if self.vibe_locked else "continuidad"
+            ok = self._run_block_transition(mode=next_mode, use_prefetch=True)
+            if not ok:
+                with self._lock:
+                    if self._block_generation == gen:
+                        self._auto_advance_triggered_gen = -1
+
+    # ------------------------------------------------------------------
+    # Emisores seguros de eventos hacia la UI
+    # ------------------------------------------------------------------
+
+    def _set_state(self, state: str, message: str) -> None:
+        with self._lock:
+            self._state = state
+            self._status_message = message
+        if self.on_state_change is not None:
+            try:
+                self.on_state_change(state, message)
+            except Exception as exc:
+                logger.debug("Error en on_state_change: %s", exc)
+
+    def _emit_block_and_track(
+        self,
+        block: CuratedBlock,
+        stream_info: StreamInfo,
+        index: int,
+    ) -> None:
+        if self.on_block_change is not None:
+            try:
+                self.on_block_change(block, index)
+            except Exception as exc:
+                logger.debug("Error en on_block_change: %s", exc)
+        if self.on_track_change is not None:
+            try:
+                self.on_track_change(stream_info, index, len(block.tracks))
+            except Exception as exc:
+                logger.debug("Error en on_track_change: %s", exc)
+
+    def _emit_stats(self) -> None:
+        if self.on_stats_change is not None:
+            try:
+                self.on_stats_change(self.memory.get_stats())
+            except Exception as exc:
+                logger.debug("Error en on_stats_change: %s", exc)
+
+    def _emit_script(self, script: str) -> None:
+        if self.on_script_change is not None:
+            try:
+                self.on_script_change(script)
+            except Exception as exc:
+                logger.debug("Error en on_script_change: %s", exc)

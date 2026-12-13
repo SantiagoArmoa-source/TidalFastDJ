@@ -1,0 +1,330 @@
+"""Persistencia atómica de preferencias de usuario en `user_prefs.json`.
+
+Guarda y restaura automáticamente al abrir/cerrar la aplicación:
+- Skin activo e imagen de fondo personalizada (`skin_id`, `custom_bg_image`)
+- Volúmenes independientes (`music_volume`, `dj_volume`)
+- Estado del DJ (`auto_dj` ON/SIN DJ, `dj_muted`)
+- Voz del DJ (`voice_name`, `voice_rate`, `duck_volume`, `tracks_per_block`)
+- Calidad de audio (`audio_quality`, `reload_on_quality_change`)
+- Ecualizador 10 bandas (`eq_enabled`, `eq_gains`)
+- Modo de ventana (`window_mode`: `full` o `mini`)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+from config import BASE_DIR, atomic_write_text, settings
+from i18n import DEFAULT_LANGUAGE, VALID_LANGUAGE_CODES
+from voice_engine import DUCK_VOLUME_MAX, DUCK_VOLUME_MIN, sanitize_custom_voices
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PREFS_FILE: Path = BASE_DIR / "user_prefs.json"
+EQ_BAND_COUNT: int = 10
+VALID_AUDIO_QUALITIES: tuple[str, ...] = ("HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW")
+MIN_VOICE_RATE: int = -20
+MAX_VOICE_RATE: int = 30
+_VOICE_RATE_RE = re.compile(r"^([+-]\d+)%$")
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(val)))
+
+
+def _validate_audio_quality(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().upper()
+    return norm if norm in VALID_AUDIO_QUALITIES else None
+
+
+def _validate_language(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    return norm if norm in VALID_LANGUAGE_CODES else None
+
+
+def _validate_voice_rate(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    m = _VOICE_RATE_RE.match(cleaned)
+    if not m:
+        return None
+    val = int(m.group(1))
+    if not (MIN_VOICE_RATE <= val <= MAX_VOICE_RATE):
+        return None
+    return cleaned
+
+
+class UserPreferences:
+    """Almacén ligero y thread-safe con guardado atómico y debounce para sliders."""
+
+    def __init__(self, file_path: Optional[Path] = None) -> None:
+        self.file_path: Path = Path(file_path) if file_path else DEFAULT_PREFS_FILE
+        self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._save_timer: Optional[threading.Timer] = None
+        self._save_gen: int = 0
+        self._closed: bool = False
+
+        # Valores por defecto
+        self.skin_id: str = "winamp_classic"
+        self.custom_bg_image: str = ""
+        self.music_volume: float = 100.0
+        self.dj_volume: float = 100.0
+        self.auto_dj: Optional[bool] = None  # None -> usa has_gemini_config la primera vez
+        self.dj_muted: bool = False
+        self.voice_name: str = settings.edge_tts_voice
+        self.voice_rate: str = "+4%"
+        self.duck_volume: float = 20.0
+        self.tracks_per_block: int = 5
+        default_q = _validate_audio_quality(settings.tidal_preferred_quality) or "HI_RES_LOSSLESS"
+        self.audio_quality: str = default_q
+        self.reload_on_quality_change: bool = True
+        self.eq_enabled: bool = True
+        self.eq_gains: list[float] = [0.0] * EQ_BAND_COUNT
+        self.window_mode: str = "full"
+        self.audio_device: str = "auto"
+        self.wasapi_exclusive: bool = False
+        self.bg_image_opacity: Optional[float] = None  # None -> usa la opacidad del skin
+        self.custom_voices: list[dict[str, str]] = []
+        self.language: str = DEFAULT_LANGUAGE
+        self.close_to_tray: bool = True
+        self.gemini_auto_fallback: bool = True
+
+        self.load()
+
+    def load(self) -> None:
+        """Carga preferencias desde disco si el archivo existe."""
+        if not self.file_path.is_file():
+            return
+        try:
+            raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+        except Exception as exc:
+            logger.warning("No se pudo leer %s (%s); se usarán valores por defecto.", self.file_path, exc)
+            return
+
+        with self._lock:
+            if isinstance(raw.get("skin_id"), str) and raw["skin_id"].strip():
+                self.skin_id = raw["skin_id"].strip()
+            if isinstance(raw.get("custom_bg_image"), str):
+                self.custom_bg_image = raw["custom_bg_image"].strip()
+            if isinstance(raw.get("music_volume"), (int, float)):
+                self.music_volume = round(_clamp(raw["music_volume"], 0.0, 100.0), 1)
+            if isinstance(raw.get("dj_volume"), (int, float)):
+                self.dj_volume = round(_clamp(raw["dj_volume"], 0.0, 100.0), 1)
+            if isinstance(raw.get("auto_dj"), bool):
+                self.auto_dj = raw["auto_dj"]
+            if isinstance(raw.get("dj_muted"), bool):
+                self.dj_muted = raw["dj_muted"]
+            if isinstance(raw.get("voice_name"), str) and raw["voice_name"].strip():
+                self.voice_name = raw["voice_name"].strip()
+            valid_rate = _validate_voice_rate(raw.get("voice_rate"))
+            if valid_rate is not None:
+                self.voice_rate = valid_rate
+            elif "voice_rate" in raw:
+                self.voice_rate = "+4%"
+            if isinstance(raw.get("duck_volume"), (int, float)):
+                self.duck_volume = round(_clamp(raw["duck_volume"], DUCK_VOLUME_MIN, DUCK_VOLUME_MAX), 1)
+            if isinstance(raw.get("tracks_per_block"), (int, float)):
+                self.tracks_per_block = max(3, min(8, int(raw["tracks_per_block"])))
+            valid_quality = _validate_audio_quality(raw.get("audio_quality"))
+            if valid_quality is not None:
+                self.audio_quality = valid_quality
+            elif "audio_quality" in raw:
+                self.audio_quality = _validate_audio_quality(settings.tidal_preferred_quality) or "HI_RES_LOSSLESS"
+            if isinstance(raw.get("reload_on_quality_change"), bool):
+                self.reload_on_quality_change = raw["reload_on_quality_change"]
+            if isinstance(raw.get("eq_enabled"), bool):
+                self.eq_enabled = raw["eq_enabled"]
+            gains = raw.get("eq_gains")
+            if isinstance(gains, list) and len(gains) == EQ_BAND_COUNT:
+                try:
+                    self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in gains]
+                except (TypeError, ValueError):
+                    pass
+            mode = raw.get("window_mode")
+            if mode in ("full", "mini"):
+                self.window_mode = mode
+            if isinstance(raw.get("audio_device"), str) and raw["audio_device"].strip():
+                self.audio_device = raw["audio_device"].strip()
+            if isinstance(raw.get("wasapi_exclusive"), bool):
+                self.wasapi_exclusive = raw["wasapi_exclusive"]
+            op = raw.get("bg_image_opacity")
+            if isinstance(op, (int, float)) and not isinstance(op, bool):
+                self.bg_image_opacity = round(_clamp(op, 0.0, 1.0), 2)
+            if "custom_voices" in raw:
+                self.custom_voices = sanitize_custom_voices(raw.get("custom_voices"))
+            valid_lang = _validate_language(raw.get("language"))
+            if valid_lang is not None:
+                self.language = valid_lang
+            elif "language" in raw:
+                self.language = DEFAULT_LANGUAGE
+            if isinstance(raw.get("close_to_tray"), bool):
+                self.close_to_tray = raw["close_to_tray"]
+            if isinstance(raw.get("gemini_auto_fallback"), bool):
+                self.gemini_auto_fallback = raw["gemini_auto_fallback"]
+
+    def _snapshot_unlocked(self) -> dict[str, Any]:
+        return {
+            "skin_id": self.skin_id,
+            "custom_bg_image": self.custom_bg_image,
+            "music_volume": round(self.music_volume, 1),
+            "dj_volume": round(self.dj_volume, 1),
+            "auto_dj": self.auto_dj,
+            "dj_muted": self.dj_muted,
+            "voice_name": self.voice_name,
+            "voice_rate": self.voice_rate,
+            "duck_volume": round(self.duck_volume, 1),
+            "tracks_per_block": int(self.tracks_per_block),
+            "audio_quality": self.audio_quality,
+            "reload_on_quality_change": self.reload_on_quality_change,
+            "eq_enabled": self.eq_enabled,
+            "eq_gains": [round(float(g), 1) for g in self.eq_gains],
+            "window_mode": self.window_mode,
+            "audio_device": self.audio_device,
+            "wasapi_exclusive": self.wasapi_exclusive,
+            "bg_image_opacity": self.bg_image_opacity,
+            "custom_voices": [dict(v) for v in self.custom_voices],
+            "language": self.language,
+            "close_to_tray": self.close_to_tray,
+            "gemini_auto_fallback": self.gemini_auto_fallback,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_unlocked()
+
+    def update(self, *, immediate: bool = True, **changes: Any) -> None:
+        """Actualiza uno o más campos y persiste a disco (inmediato o con debounce)."""
+        with self._lock:
+            for key, val in changes.items():
+                if not hasattr(self, key):
+                    continue
+                if key in ("music_volume", "dj_volume"):
+                    if not isinstance(val, bool):
+                        try:
+                            setattr(self, key, round(_clamp(float(val), 0.0, 100.0), 1))
+                        except (TypeError, ValueError):
+                            logger.warning("Valor inválido para %s: %r", key, val)
+                elif key == "duck_volume":
+                    if not isinstance(val, bool):
+                        try:
+                            setattr(self, key, round(_clamp(float(val), DUCK_VOLUME_MIN, DUCK_VOLUME_MAX), 1))
+                        except (TypeError, ValueError):
+                            logger.warning("Valor inválido para %s: %r", key, val)
+                elif key == "tracks_per_block":
+                    if not isinstance(val, bool):
+                        try:
+                            setattr(self, key, max(3, min(8, int(val))))
+                        except (TypeError, ValueError):
+                            logger.warning("Valor inválido para %s: %r", key, val)
+                elif key == "eq_gains" and isinstance(val, (list, tuple)) and len(val) == EQ_BAND_COUNT:
+                    try:
+                        self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in val]
+                    except (TypeError, ValueError):
+                        logger.warning("Valores inválidos para eq_gains: %r", val)
+                elif key == "audio_quality":
+                    valid_q = _validate_audio_quality(val)
+                    if valid_q is not None:
+                        self.audio_quality = valid_q
+                elif key == "voice_rate":
+                    valid_r = _validate_voice_rate(val)
+                    if valid_r is not None:
+                        self.voice_rate = valid_r
+                elif key == "window_mode" and val in ("full", "mini"):
+                    self.window_mode = str(val)
+                elif key == "bg_image_opacity":
+                    if val is None:
+                        self.bg_image_opacity = None
+                    elif not isinstance(val, bool):
+                        try:
+                            self.bg_image_opacity = round(_clamp(float(val), 0.0, 1.0), 2)
+                        except (TypeError, ValueError):
+                            logger.warning("Valor inválido para bg_image_opacity: %r", val)
+                elif key == "custom_voices":
+                    self.custom_voices = sanitize_custom_voices(val)
+                elif key == "language":
+                    valid_l = _validate_language(val)
+                    if valid_l is not None:
+                        self.language = valid_l
+                elif key == "close_to_tray":
+                    if isinstance(val, bool):
+                        self.close_to_tray = val
+                elif key == "gemini_auto_fallback":
+                    if isinstance(val, bool):
+                        self.gemini_auto_fallback = val
+                else:
+                    setattr(self, key, val)
+
+        if immediate:
+            self.save_now()
+        else:
+            self._schedule_save()
+
+    def _schedule_save(self, delay_sec: float = 0.35) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+            self._save_gen += 1
+            gen = self._save_gen
+            timer = threading.Timer(delay_sec, self._save_from_timer, args=(gen,))
+            timer.daemon = True
+            self._save_timer = timer
+        timer.start()
+
+    def _save_from_timer(self, gen: int) -> None:
+        with self._io_lock:
+            with self._lock:
+                if self._closed or gen != self._save_gen:
+                    return
+                self._save_timer = None
+                payload = self._snapshot_unlocked()
+            self._write_payload(payload)
+
+    def _write_payload(self, payload: dict[str, Any]) -> None:
+        try:
+            atomic_write_text(
+                self.file_path,
+                json.dumps(payload, indent=2, ensure_ascii=False),
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("No se pudo guardar %s: %s", self.file_path, exc)
+
+    def save_now(self) -> None:
+        """Escribe `user_prefs.json` de forma atómica con archivo temporal único."""
+        with self._io_lock:
+            with self._lock:
+                self._save_gen += 1
+                if self._save_timer is not None:
+                    self._save_timer.cancel()
+                    self._save_timer = None
+                payload = self._snapshot_unlocked()
+            self._write_payload(payload)
+
+    def close(self) -> None:
+        """Cancela cualquier timer pendiente, bloquea futuros timers y persiste al cerrar."""
+        with self._io_lock:
+            with self._lock:
+                already_closed = self._closed
+                self._closed = True
+                self._save_gen += 1
+                if self._save_timer is not None:
+                    self._save_timer.cancel()
+                    self._save_timer = None
+                if already_closed:
+                    return
+                payload = self._snapshot_unlocked()
+            self._write_payload(payload)

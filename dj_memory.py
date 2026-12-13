@@ -1,0 +1,774 @@
+"""Memoria y aprendizaje a largo plazo del DJ AI (TidalFast DJ).
+
+Características:
+- Persistencia atómica en JSON (`dj_memory.json` vía archivo `.tmp` + `os.replace`).
+- Historiales rodantes acotados:
+  played (2000), skipped (500), completed (500), rejected_vibes (60),
+  recent_vibes (36), recent_pillars (20).
+- Cooldowns anti-repetición:
+  * Temas reproducidos excluidos por 21 días (504 h).
+  * Temas saltados excluidos por 45 días (1080 h).
+  * Artistas recientes bloqueados (últimas 50 canciones / 48 h + bloque actual).
+- Puntajes con decaimiento temporal exponencial (vida media de 45 días):
+  `artist_scores` (máx. 600) y `vibe_scores` (máx. 300).
+- Preferencias por franja horaria (`manana`, `tarde`, `noche`, `madrugada`).
+- Sistema de feedback implícito/explícito y progresión RPG: `nivel = 1 + floor(sqrt(xp / 45))`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import random
+import re
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from config import BASE_DIR, atomic_write_text
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MEMORY_FILE: Path = BASE_DIR / "dj_memory.json"
+
+# Límites rodantes
+MAX_PLAYED = 2000
+MAX_SKIPPED = 500
+MAX_COMPLETED = 500
+MAX_REJECTED_VIBES = 60
+MAX_RECENT_VIBES = 36
+MAX_RECENT_PILLARS = 20
+MAX_ARTIST_SCORES = 600
+MAX_VIBE_SCORES = 300
+
+# Ventanas de cooldown (segundos)
+PLAYED_COOLDOWN_SECONDS = 21 * 24 * 3600       # 21 días (504 h)
+SKIPPED_COOLDOWN_SECONDS = 45 * 24 * 3600     # 45 días (1080 h)
+RECENT_ARTIST_HOURS = 48
+RECENT_ARTIST_TRACK_WINDOW = 50
+
+# Vida media de decaimiento exponencial (45 días)
+HALF_LIFE_DAYS = 45.0
+HALF_LIFE_SECONDS = HALF_LIFE_DAYS * 24 * 3600
+LN2 = math.log(2.0)
+
+TIME_SLOTS: tuple[str, ...] = ("manana", "tarde", "noche", "madrugada")
+
+
+def get_current_time_slot(now: Optional[datetime] = None) -> str:
+    """Clasifica la hora actual en `manana`, `tarde`, `noche` o `madrugada`."""
+    hour = (now or datetime.now()).hour
+    if 6 <= hour < 12:
+        return "manana"
+    if 12 <= hour < 19:
+        return "tarde"
+    if 19 <= hour < 24:
+        return "noche"
+    return "madrugada"
+
+
+def normalize_key(text: str) -> str:
+    return " ".join((text or "").strip().lower().split())
+
+
+def primary_artist_name(artist_field: str) -> str:
+    """Extrae el artista principal de cadenas como 'Artist A, Artist B feat. C'."""
+    raw = (artist_field or "").strip()
+    for sep in (",", " feat.", " ft.", " & ", " x ", " / ", ";"):
+        idx = raw.lower().find(sep)
+        if idx > 0:
+            raw = raw[:idx]
+    return raw.strip() or "Artista desconocido"
+
+
+_EDITION_TAG_RE = re.compile(
+    r"\b(?:remaster(?:ed|izado)?|deluxe|edition|edici[oó]n|version|versi[oó]n|mono|stereo"
+    r"|radio\s+edit|single\s+edit|album\s+version|single\s+version|original\s+mix"
+    r"|extended\s+mix|club\s+mix|anniversary|expanded|bonus(?:\s+track)?|explicit|clean"
+    r"|live|ao\s+vivo|en\s+vivo|unplugged|acoustic|ac[uú]stico|(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_FEAT_PAREN_RE = re.compile(r"\(\s*(?:feat\.?|ft\.?|featuring)\b[^)]*\)", re.IGNORECASE)
+_FEAT_BRACKET_RE = re.compile(r"\[\s*(?:feat\.?|ft\.?|featuring)\b[^\]]*\]", re.IGNORECASE)
+_FEAT_TAIL_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\b.+$", re.IGNORECASE)
+_PAREN_OR_BRACKET_RE = re.compile(r"\(([^)]*)\)|\[([^\]]*)\]")
+
+
+def canonical_track_title(title: str) -> str:
+    """Normaliza un título quitando etiquetas de remaster/edición/featuring sin borrar el título."""
+    raw = (title or "").strip()
+    if not raw:
+        return ""
+    s = _FEAT_PAREN_RE.sub(" ", raw)
+    s = _FEAT_BRACKET_RE.sub(" ", s)
+    s = _FEAT_TAIL_RE.sub("", s)
+
+    def _strip_edition_bracket(match: re.Match[str]) -> str:
+        inner = match.group(1) if match.group(1) is not None else (match.group(2) or "")
+        if _EDITION_TAG_RE.search(inner):
+            return " "
+        return f" {inner} "
+
+    s = _PAREN_OR_BRACKET_RE.sub(_strip_edition_bracket, s)
+    parts = re.split(r"\s+[-–—]\s+", s)
+    while len(parts) > 1 and _EDITION_TAG_RE.search(parts[-1]):
+        parts.pop()
+    s = " ".join(parts)
+    s = re.sub(r"[^\w\s]", " ", s.lower())
+    cleaned = " ".join(s.split())
+    return cleaned or normalize_key(raw)
+
+
+def canonical_track_key(artist: str, title: str) -> str:
+    """Devuelve clave canónica `'artista_principal|titulo_base'` o `''` si falta alguno."""
+    if not (artist or "").strip() or not (title or "").strip():
+        return ""
+    p_art = normalize_key(primary_artist_name(artist))
+    c_title = canonical_track_title(title)
+    if not p_art or not c_title:
+        return ""
+    return f"{p_art}|{c_title}"
+
+
+def _decay_value(score: float, last_ts: float, now_ts: float) -> float:
+    try:
+        s = float(score)
+        lt = float(last_ts)
+        nt = float(now_ts)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(s):
+        return 0.0
+    if not (math.isfinite(lt) and math.isfinite(nt)):
+        return s
+    elapsed = nt - lt
+    if elapsed <= 0.0 or not math.isfinite(elapsed):
+        return s if elapsed <= 0.0 else 0.0
+    exponent = -LN2 * (elapsed / HALF_LIFE_SECONDS)
+    if exponent < -700.0:
+        return 0.0
+    result = s * math.exp(exponent)
+    return result if math.isfinite(result) else 0.0
+
+
+class DJMemory:
+    """Almacén persistente thread-safe de memoria musical, afinidades y progresión XP."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path: Path = Path(path) if path else DEFAULT_MEMORY_FILE
+        self._lock = threading.RLock()
+        self._data: dict[str, Any] = self._empty_state()
+        self._load()
+
+    @staticmethod
+    def _empty_state() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "xp": 0,
+            "sets_started": 0,
+            "likes_count": 0,
+            "dislikes_count": 0,
+            "completed_count": 0,
+            "played": [],          # [{"id", "title", "artist", "ts"}]
+            "skipped": [],         # [{"id", "title", "artist", "ts"}]
+            "completed": [],       # [{"id", "title", "artist", "ts"}]
+            "rejected_vibes": [],  # [{"vibe", "pillar", "slot", "ts"}]
+            "recent_vibes": [],    # [{"vibe", "tag", "pillar", "ts"}]
+            "recent_pillars": [],  # ["rotacion_y_afines", ...]
+            "artist_scores": {},   # {norm_artist: {"name", "score", "ts"}}
+            "vibe_scores": {},     # {norm_vibe: {"label", "score", "ts"}}
+            "slot_pillars": {slot: {} for slot in TIME_SLOTS},  # {slot: {pillar: {"score", "ts"}}}
+            "slot_vibes": {slot: {} for slot in TIME_SLOTS},    # {slot: {vibe: {"score", "ts"}}}
+        }
+
+    # ------------------------------------------------------------------
+    # Persistencia atómica JSON
+    # ------------------------------------------------------------------
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                base = self._empty_state()
+                for key in base:
+                    if key in raw and isinstance(raw[key], type(base[key])):
+                        base[key] = raw[key]
+                for slot in TIME_SLOTS:
+                    base["slot_pillars"].setdefault(slot, {})
+                    base["slot_vibes"].setdefault(slot, {})
+                self._data = base
+        except Exception as exc:
+            logger.warning("No se pudo cargar %s (%s); iniciando memoria limpia.", self.path, exc)
+
+    def save(self) -> None:
+        """Persiste el estado en disco de forma atómica con archivo temporal único."""
+        with self._lock:
+            atomic_write_text(
+                self.path,
+                json.dumps(self._data, ensure_ascii=False, indent=2),
+            )
+
+    # ------------------------------------------------------------------
+    # Progresión RPG (XP y Nivel)
+    # ------------------------------------------------------------------
+
+    @property
+    def xp(self) -> int:
+        with self._lock:
+            return int(self._data["xp"])
+
+    @property
+    def level(self) -> int:
+        return 1 + math.floor(math.sqrt(max(0, self.xp) / 45.0))
+
+    def level_progress(self) -> tuple[int, int, float]:
+        """Devuelve `(nivel, xp_total, progreso_0_a_1_en_nivel_actual)`."""
+        xp_val = self.xp
+        lvl = 1 + math.floor(math.sqrt(max(0, xp_val) / 45.0))
+        cur_floor = 45 * ((lvl - 1) ** 2)
+        next_floor = 45 * (lvl ** 2)
+        span = max(1, next_floor - cur_floor)
+        ratio = min(1.0, max(0.0, (xp_val - cur_floor) / span))
+        return lvl, xp_val, ratio
+
+    def _add_xp(self, amount: int) -> None:
+        self._data["xp"] = max(0, int(self._data["xp"]) + int(amount))
+
+    # ------------------------------------------------------------------
+    # Puntajes con decaimiento exponencial (vida media 45 días)
+    # ------------------------------------------------------------------
+
+    def _update_decayed_bucket(
+        self,
+        bucket: dict[str, dict[str, Any]],
+        raw_key: str,
+        delta: float,
+        *,
+        label_field: str,
+        max_items: int,
+        now_ts: float,
+    ) -> None:
+        norm = normalize_key(raw_key)
+        if not norm:
+            return
+        entry = bucket.get(norm)
+        if entry is not None:
+            current = _decay_value(float(entry.get("score", 0.0)), float(entry.get("ts", now_ts)), now_ts)
+            new_score = max(-15.0, min(30.0, current + delta))
+            entry["score"] = round(new_score, 3)
+            entry["ts"] = now_ts
+            entry[label_field] = raw_key.strip()
+        else:
+            bucket[norm] = {
+                label_field: raw_key.strip(),
+                "score": round(max(-15.0, min(30.0, delta)), 3),
+                "ts": now_ts,
+            }
+
+        if len(bucket) > max_items:
+            # Podar las entradas de menor relevancia absoluta tras decaimiento
+            scored = sorted(
+                bucket.items(),
+                key=lambda kv: abs(_decay_value(float(kv[1].get("score", 0.0)), float(kv[1].get("ts", now_ts)), now_ts)),
+                reverse=True,
+            )
+            bucket.clear()
+            bucket.update(scored[:max_items])
+
+    def _update_slot_score(
+        self,
+        slot_map: dict[str, dict[str, dict[str, float]]],
+        slot: str,
+        key: str,
+        delta: float,
+        now_ts: float,
+        max_per_slot: int = 80,
+    ) -> None:
+        norm = normalize_key(key)
+        if not norm:
+            return
+        sub = slot_map.setdefault(slot, {})
+        entry = sub.get(norm)
+        if entry is not None:
+            cur = _decay_value(float(entry.get("score", 0.0)), float(entry.get("ts", now_ts)), now_ts)
+            sub[norm] = {"score": round(max(-10.0, min(20.0, cur + delta)), 3), "ts": now_ts}
+        else:
+            sub[norm] = {"score": round(max(-10.0, min(20.0, delta)), 3), "ts": now_ts}
+
+        if len(sub) > max_per_slot:
+            ordered = sorted(
+                sub.items(),
+                key=lambda kv: abs(_decay_value(float(kv[1].get("score", 0.0)), float(kv[1].get("ts", now_ts)), now_ts)),
+                reverse=True,
+            )
+            slot_map[slot] = dict(ordered[:max_per_slot])
+
+    # ------------------------------------------------------------------
+    # Señales de feedback (implícitas y explícitas)
+    # ------------------------------------------------------------------
+
+    def record_set_started(
+        self,
+        *,
+        vibe_title: str,
+        vibe_tag: str,
+        pillar: str,
+        time_slot: Optional[str] = None,
+    ) -> None:
+        """Inicio de set: +10 XP y registro en historial rodante de vibras/pilares."""
+        now_ts = time.time()
+        slot = time_slot or get_current_time_slot()
+        with self._lock:
+            self._add_xp(10)
+            self._data["sets_started"] = int(self._data["sets_started"]) + 1
+            self._data["recent_vibes"].append(
+                {"vibe": vibe_title, "tag": vibe_tag, "pillar": pillar, "slot": slot, "ts": now_ts}
+            )
+            self._data["recent_vibes"] = self._data["recent_vibes"][-MAX_RECENT_VIBES:]
+            self._data["recent_pillars"].append(pillar)
+            self._data["recent_pillars"] = self._data["recent_pillars"][-MAX_RECENT_PILLARS:]
+        self.save()
+
+    def record_track_played(self, track_id: int | str, title: str, artist: str) -> None:
+        """Registra que un tema comenzó a sonar (cooldown de 7 días)."""
+        now_ts = time.time()
+        p_artist = primary_artist_name(artist)
+        with self._lock:
+            self._data["played"].append(
+                {"id": str(track_id), "title": title, "artist": p_artist, "ts": now_ts}
+            )
+            self._data["played"] = self._data["played"][-MAX_PLAYED:]
+        self.save()
+
+    def record_track_completed(
+        self,
+        track_id: int | str,
+        title: str,
+        artist: str,
+        *,
+        vibe_tag: str = "",
+        pillar: str = "",
+        time_slot: Optional[str] = None,
+    ) -> None:
+        """Tema escuchado ≥72%: +15 XP, +1.6 artista, +0.9 vibe/franja."""
+        now_ts = time.time()
+        slot = time_slot or get_current_time_slot()
+        p_artist = primary_artist_name(artist)
+        with self._lock:
+            self._add_xp(15)
+            self._data["completed_count"] = int(self._data["completed_count"]) + 1
+            self._data["completed"].append(
+                {"id": str(track_id), "title": title, "artist": p_artist, "ts": now_ts}
+            )
+            self._data["completed"] = self._data["completed"][-MAX_COMPLETED:]
+            self._update_decayed_bucket(
+                self._data["artist_scores"], p_artist, +1.6, label_field="name", max_items=MAX_ARTIST_SCORES, now_ts=now_ts
+            )
+            if vibe_tag:
+                self._update_decayed_bucket(
+                    self._data["vibe_scores"], vibe_tag, +0.9, label_field="label", max_items=MAX_VIBE_SCORES, now_ts=now_ts
+                )
+                self._update_slot_score(self._data["slot_vibes"], slot, vibe_tag, +0.9, now_ts)
+            if pillar:
+                self._update_slot_score(self._data["slot_pillars"], slot, pillar, +0.9, now_ts)
+        self.save()
+
+    def record_early_skip(
+        self,
+        track_id: int | str,
+        title: str,
+        artist: str,
+        *,
+        vibe_tag: str = "",
+        pillar: str = "",
+        time_slot: Optional[str] = None,
+    ) -> None:
+        """Skip temprano (<26 s): +4 XP, -1.8 artista, -0.7 vibe/franja, cooldown 14 días."""
+        now_ts = time.time()
+        slot = time_slot or get_current_time_slot()
+        p_artist = primary_artist_name(artist)
+        with self._lock:
+            self._add_xp(4)
+            self._data["skipped"].append(
+                {"id": str(track_id), "title": title, "artist": p_artist, "ts": now_ts}
+            )
+            self._data["skipped"] = self._data["skipped"][-MAX_SKIPPED:]
+            self._update_decayed_bucket(
+                self._data["artist_scores"], p_artist, -1.8, label_field="name", max_items=MAX_ARTIST_SCORES, now_ts=now_ts
+            )
+            if vibe_tag:
+                self._update_decayed_bucket(
+                    self._data["vibe_scores"], vibe_tag, -0.7, label_field="label", max_items=MAX_VIBE_SCORES, now_ts=now_ts
+                )
+                self._update_slot_score(self._data["slot_vibes"], slot, vibe_tag, -0.7, now_ts)
+            if pillar:
+                self._update_slot_score(self._data["slot_pillars"], slot, pillar, -0.7, now_ts)
+        self.save()
+
+    def record_like(
+        self,
+        track_id: int | str,
+        title: str,
+        artist: str,
+        *,
+        vibe_tag: str = "",
+        pillar: str = "",
+        time_slot: Optional[str] = None,
+    ) -> None:
+        """Like explícito (♥ +XP): +30 XP, +3.2 artista, +2.4 vibe/franja."""
+        now_ts = time.time()
+        slot = time_slot or get_current_time_slot()
+        p_artist = primary_artist_name(artist)
+        with self._lock:
+            self._add_xp(30)
+            self._data["likes_count"] = int(self._data["likes_count"]) + 1
+            self._update_decayed_bucket(
+                self._data["artist_scores"], p_artist, +3.2, label_field="name", max_items=MAX_ARTIST_SCORES, now_ts=now_ts
+            )
+            if vibe_tag:
+                self._update_decayed_bucket(
+                    self._data["vibe_scores"], vibe_tag, +2.4, label_field="label", max_items=MAX_VIBE_SCORES, now_ts=now_ts
+                )
+                self._update_slot_score(self._data["slot_vibes"], slot, vibe_tag, +2.4, now_ts)
+            if pillar:
+                self._update_slot_score(self._data["slot_pillars"], slot, pillar, +2.4, now_ts)
+        self.save()
+
+    def record_dislike(
+        self,
+        track_id: int | str,
+        title: str,
+        artist: str,
+        *,
+        vibe_tag: str = "",
+        pillar: str = "",
+        time_slot: Optional[str] = None,
+    ) -> None:
+        """Dislike / NOPE explícito: +10 XP, -3.0 artista, -2.0 vibe/franja, cooldown 14 días."""
+        now_ts = time.time()
+        slot = time_slot or get_current_time_slot()
+        p_artist = primary_artist_name(artist)
+        with self._lock:
+            self._add_xp(10)
+            self._data["dislikes_count"] = int(self._data["dislikes_count"]) + 1
+            self._data["skipped"].append(
+                {"id": str(track_id), "title": title, "artist": p_artist, "ts": now_ts}
+            )
+            self._data["skipped"] = self._data["skipped"][-MAX_SKIPPED:]
+            self._update_decayed_bucket(
+                self._data["artist_scores"], p_artist, -3.0, label_field="name", max_items=MAX_ARTIST_SCORES, now_ts=now_ts
+            )
+            if vibe_tag:
+                self._update_decayed_bucket(
+                    self._data["vibe_scores"], vibe_tag, -2.0, label_field="label", max_items=MAX_VIBE_SCORES, now_ts=now_ts
+                )
+                self._update_slot_score(self._data["slot_vibes"], slot, vibe_tag, -2.0, now_ts)
+            if pillar:
+                self._update_slot_score(self._data["slot_pillars"], slot, pillar, -2.0, now_ts)
+        self.save()
+
+    def record_rejected_vibe(
+        self,
+        vibe_tag: str,
+        pillar: str,
+        *,
+        time_slot: Optional[str] = None,
+    ) -> None:
+        """Vibe rechazada (cambiar vibe antes de 75 s del inicio del set): +5 XP, -2.2 vibe/franja."""
+        now_ts = time.time()
+        slot = time_slot or get_current_time_slot()
+        with self._lock:
+            self._add_xp(5)
+            self._data["rejected_vibes"].append(
+                {"vibe": vibe_tag, "pillar": pillar, "slot": slot, "ts": now_ts}
+            )
+            self._data["rejected_vibes"] = self._data["rejected_vibes"][-MAX_REJECTED_VIBES:]
+            if vibe_tag:
+                self._update_decayed_bucket(
+                    self._data["vibe_scores"], vibe_tag, -2.2, label_field="label", max_items=MAX_VIBE_SCORES, now_ts=now_ts
+                )
+                self._update_slot_score(self._data["slot_vibes"], slot, vibe_tag, -2.2, now_ts)
+            if pillar:
+                self._update_slot_score(self._data["slot_pillars"], slot, pillar, -2.2, now_ts)
+        self.save()
+
+    # ------------------------------------------------------------------
+    # Consultas de cooldowns, bloqueos, afinidades y estadísticas
+    # ------------------------------------------------------------------
+
+    def get_excluded_track_ids(self, extra_ids: Iterable[int | str] = ()) -> set[str]:
+        """IDs bloqueados: reproducidos en últimos 21 días, saltados en últimos 45 días o extra."""
+        now_ts = time.time()
+        excluded: set[str] = {str(x) for x in extra_ids if x is not None and str(x).strip()}
+        with self._lock:
+            for item in self._data["played"]:
+                if now_ts - float(item.get("ts", 0.0)) <= PLAYED_COOLDOWN_SECONDS:
+                    excluded.add(str(item.get("id", "")))
+            for item in self._data["skipped"]:
+                if now_ts - float(item.get("ts", 0.0)) <= SKIPPED_COOLDOWN_SECONDS:
+                    excluded.add(str(item.get("id", "")))
+        excluded.discard("")
+        return excluded
+
+    def get_excluded_track_keys(
+        self,
+        extra_tracks: Iterable[tuple[str, str]] = (),
+    ) -> set[str]:
+        """Claves canónicas `(artista, título base)` bloqueadas por cooldown o bloque actual."""
+        now_ts = time.time()
+        excluded: set[str] = set()
+        with self._lock:
+            for item in self._data["played"]:
+                if now_ts - float(item.get("ts", 0.0)) <= PLAYED_COOLDOWN_SECONDS:
+                    key = canonical_track_key(str(item.get("artist", "")), str(item.get("title", "")))
+                    if key:
+                        excluded.add(key)
+            for item in self._data["skipped"]:
+                if now_ts - float(item.get("ts", 0.0)) <= SKIPPED_COOLDOWN_SECONDS:
+                    key = canonical_track_key(str(item.get("artist", "")), str(item.get("title", "")))
+                    if key:
+                        excluded.add(key)
+        for art, tit in extra_tracks:
+            key = canonical_track_key(str(art), str(tit))
+            if key:
+                excluded.add(key)
+        excluded.discard("")
+        return excluded
+
+    def get_recent_artists(self, extra_block_artists: Iterable[str] = ()) -> set[str]:
+        """Artistas bloqueados: últimas 50 canciones / últimas 48 h + artistas del bloque actual."""
+        now_ts = time.time()
+        cutoff = now_ts - RECENT_ARTIST_HOURS * 3600
+        blocked: set[str] = set()
+        with self._lock:
+            played = self._data["played"]
+            for item in played[-RECENT_ARTIST_TRACK_WINDOW:]:
+                blocked.add(normalize_key(primary_artist_name(item.get("artist", ""))))
+            for item in played:
+                if float(item.get("ts", 0.0)) >= cutoff:
+                    blocked.add(normalize_key(primary_artist_name(item.get("artist", ""))))
+        for art in extra_block_artists:
+            blocked.add(normalize_key(primary_artist_name(art)))
+        blocked.discard("")
+        return blocked
+
+    def get_recent_artists_ordered(
+        self,
+        extra_block_artists: Iterable[str] = (),
+        *,
+        limit: Optional[int] = None,
+    ) -> list[str]:
+        """Devuelve artistas en cooldown ordenados del más reciente al más antiguo (sin repetir)."""
+        now_ts = time.time()
+        cutoff = now_ts - RECENT_ARTIST_HOURS * 3600
+        seen: set[str] = set()
+        ordered: list[str] = []
+
+        def _push(raw_art: str) -> None:
+            if not (raw_art or "").strip():
+                return
+            p_art = primary_artist_name(raw_art)
+            norm = normalize_key(p_art)
+            if not norm or norm in seen:
+                return
+            seen.add(norm)
+            ordered.append(p_art)
+
+        for art in extra_block_artists:
+            _push(str(art))
+            if limit is not None and len(ordered) >= limit:
+                return ordered
+
+        with self._lock:
+            played = self._data["played"]
+            min_window_idx = max(0, len(played) - RECENT_ARTIST_TRACK_WINDOW)
+            for idx in range(len(played) - 1, -1, -1):
+                item = played[idx]
+                in_window = idx >= min_window_idx
+                in_hours = float(item.get("ts", 0.0)) >= cutoff
+                if not in_window and not in_hours:
+                    continue
+                _push(str(item.get("artist", "")))
+                if limit is not None and len(ordered) >= limit:
+                    break
+        return ordered
+
+    def sample_affinity_artists(
+        self,
+        *,
+        limit: int = 8,
+        pool_size: int = 28,
+        excluded_artists: Iterable[str] = (),
+    ) -> list[str]:
+        """Muestreo aleatorio ponderado de artistas afines excluyendo los que están en cooldown."""
+        if limit <= 0:
+            return []
+        excluded_norm = {
+            normalize_key(primary_artist_name(str(a)))
+            for a in excluded_artists
+            if str(a).strip()
+        }
+        top_pool = self.get_top_affinity_artists(limit=pool_size)
+        candidates = [
+            (name, score)
+            for name, score in top_pool
+            if normalize_key(primary_artist_name(name)) not in excluded_norm
+        ]
+        if len(candidates) <= limit:
+            return [name for name, _ in candidates]
+
+        remaining = list(candidates)
+        picked: list[str] = []
+        while remaining and len(picked) < limit:
+            weights = [max(0.2, math.sqrt(max(0.05, sc))) for _, sc in remaining]
+            chosen = random.choices(remaining, weights=weights, k=1)[0]
+            picked.append(chosen[0])
+            remaining.remove(chosen)
+        return picked
+
+    def get_recent_pillars(self, count: int = 3) -> list[str]:
+        with self._lock:
+            return list(self._data["recent_pillars"][-count:])
+
+    def get_recent_vibes(self, count: int = 6) -> list[str]:
+        with self._lock:
+            return [str(v.get("vibe", "")) for v in self._data["recent_vibes"][-count:] if v.get("vibe")]
+
+    def get_rejected_vibes(self, count: int = 8) -> list[str]:
+        with self._lock:
+            return [str(v.get("vibe", "")) for v in self._data["rejected_vibes"][-count:] if v.get("vibe")]
+
+    def get_recent_played_labels(
+        self,
+        count: int = 40,
+        *,
+        extra_labels: Iterable[str] = (),
+    ) -> list[str]:
+        """Devuelve etiquetas recientes únicas (más nuevas primero) para no repetir en prompt."""
+        seen_keys: set[str] = set()
+        labels: list[str] = []
+
+        def _push_label(raw_artist: str, raw_title: str, formatted: str) -> None:
+            ckey = canonical_track_key(raw_artist, raw_title) or normalize_key(formatted)
+            if not ckey or ckey in seen_keys:
+                return
+            seen_keys.add(ckey)
+            labels.append(formatted)
+
+        for raw in extra_labels:
+            txt = str(raw or "").strip()
+            if not txt:
+                continue
+            if " - " in txt:
+                art, tit = txt.split(" - ", 1)
+                _push_label(art, tit, txt)
+            else:
+                _push_label("", "", txt)
+            if len(labels) >= count:
+                return labels
+
+        with self._lock:
+            for item in reversed(self._data["played"]):
+                art = str(item.get("artist", "")).strip()
+                tit = str(item.get("title", "")).strip()
+                if not art or not tit:
+                    continue
+                _push_label(art, tit, f"{art} - {tit}")
+                if len(labels) >= count:
+                    break
+        return labels
+
+    def get_recent_skipped_labels(self, count: int = 15) -> list[str]:
+        """Devuelve temas saltados/rechazados dentro del cooldown (más recientes primero)."""
+        now_ts = time.time()
+        seen_keys: set[str] = set()
+        labels: list[str] = []
+        with self._lock:
+            for item in reversed(self._data["skipped"]):
+                if now_ts - float(item.get("ts", 0.0)) > SKIPPED_COOLDOWN_SECONDS:
+                    continue
+                art = str(item.get("artist", "")).strip()
+                tit = str(item.get("title", "")).strip()
+                if not art or not tit:
+                    continue
+                ckey = canonical_track_key(art, tit) or normalize_key(f"{art} - {tit}")
+                if ckey in seen_keys:
+                    continue
+                seen_keys.add(ckey)
+                labels.append(f"{art} - {tit}")
+                if len(labels) >= count:
+                    break
+        return labels
+
+    def get_slot_pillar_weight(self, pillar: str, time_slot: Optional[str] = None) -> float:
+        """Devuelve un peso multiplicador acotado (clamp [0.55, 1.75]) por franja horaria."""
+        now_ts = time.time()
+        slot = time_slot or get_current_time_slot()
+        with self._lock:
+            entry = self._data["slot_pillars"].get(slot, {}).get(normalize_key(pillar))
+            if not entry:
+                return 1.0
+            decayed = _decay_value(float(entry.get("score", 0.0)), float(entry.get("ts", now_ts)), now_ts)
+        # Clamp estricto para nunca matar la exploración ni sobre-concentrar un pilar
+        return max(0.55, min(1.75, 1.0 + decayed * 0.12))
+
+    def get_top_affinity_artists(self, limit: int = 12) -> list[tuple[str, float]]:
+        """Devuelve artistas con puntaje positivo tras decaimiento temporal."""
+        now_ts = time.time()
+        result: list[tuple[str, float]] = []
+        with self._lock:
+            for entry in self._data["artist_scores"].values():
+                val = _decay_value(float(entry.get("score", 0.0)), float(entry.get("ts", now_ts)), now_ts)
+                if val > 0.25:
+                    result.append((str(entry.get("name", "")), round(val, 2)))
+        result.sort(key=lambda kv: kv[1], reverse=True)
+        return result[:limit]
+
+    def get_disliked_artists(self, limit: int = 12) -> list[str]:
+        now_ts = time.time()
+        result: list[tuple[str, float]] = []
+        with self._lock:
+            for entry in self._data["artist_scores"].values():
+                val = _decay_value(float(entry.get("score", 0.0)), float(entry.get("ts", now_ts)), now_ts)
+                if val < -1.0:
+                    result.append((str(entry.get("name", "")), val))
+        result.sort(key=lambda kv: kv[1])
+        return [name for name, _ in result[:limit]]
+
+    def get_top_vibes(self, limit: int = 6) -> list[str]:
+        now_ts = time.time()
+        result: list[tuple[str, float]] = []
+        with self._lock:
+            for entry in self._data["vibe_scores"].values():
+                val = _decay_value(float(entry.get("score", 0.0)), float(entry.get("ts", now_ts)), now_ts)
+                if val > 0.25:
+                    result.append((str(entry.get("label", "")), val))
+        result.sort(key=lambda kv: kv[1], reverse=True)
+        return [lbl for lbl, _ in result[:limit]]
+
+    def get_stats(self) -> dict[str, Any]:
+        """Resumen de estadísticas para el HUD y el panel CFG."""
+        lvl, xp_val, progress = self.level_progress()
+        affinities = self.get_top_affinity_artists(limit=MAX_ARTIST_SCORES)
+        excluded_count = len(self.get_excluded_track_ids())
+        with self._lock:
+            return {
+                "level": lvl,
+                "xp": xp_val,
+                "level_progress": progress,
+                "sets_started": int(self._data["sets_started"]),
+                "completed_count": int(self._data["completed_count"]),
+                "likes_count": int(self._data["likes_count"]),
+                "dislikes_count": int(self._data["dislikes_count"]),
+                "affinity_count": len(affinities),
+                "played_history_count": len(self._data["played"]),
+                "excluded_tracks_count": excluded_count,
+                "top_artists": affinities[:8],
+                "top_vibes": self.get_top_vibes(limit=5),
+                "time_slot": get_current_time_slot(),
+            }

@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import config
+import main_qt as app_main
+import user_prefs
+
+
+class ConfigAndPrefsTests(unittest.TestCase):
+    def test_atomic_write_concurrent_no_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "concurrent.json"
+
+            def worker(idx: int) -> None:
+                payload = json.dumps({"worker": idx, "items": list(range(40))})
+                config.atomic_write_text(target, payload)
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                futs = [pool.submit(worker, i) for i in range(40)]
+                for f in futs:
+                    f.result()
+
+            parsed = json.loads(target.read_text(encoding="utf-8"))
+            self.assertIsInstance(parsed, dict)
+            self.assertIn("worker", parsed)
+
+    def test_save_env_setting_sanitizes_newlines_and_invalid_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            old_env = config.ENV_FILE
+            old_val = os.environ.get("TEST_TIDALFAST_ENV_KEY")
+            try:
+                config.ENV_FILE = env_path
+                config.save_env_setting("TEST_TIDALFAST_ENV_KEY", "abc\r\nINJECT=1")
+                config.save_env_setting("BAD KEY=1", "ignored")
+                content = env_path.read_text(encoding="utf-8")
+                self.assertIn("TEST_TIDALFAST_ENV_KEY=abcINJECT=1\n", content)
+                self.assertNotIn("BAD KEY", content)
+                self.assertNotIn("\r", content)
+            finally:
+                config.ENV_FILE = old_env
+                if old_val is None:
+                    os.environ.pop("TEST_TIDALFAST_ENV_KEY", None)
+                else:
+                    os.environ["TEST_TIDALFAST_ENV_KEY"] = old_val
+
+    def test_configure_logging_creates_rotating_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            root_logger = logging.getLogger()
+            old_handlers = list(root_logger.handlers)
+            old_level = root_logger.level
+            try:
+                log_file = app_main.configure_logging(log_dir=log_dir)
+                logging.getLogger("tidalfast.test").info("mensaje de prueba rotativo")
+                for h in root_logger.handlers:
+                    h.flush()
+                self.assertTrue(log_file.is_file())
+                text = log_file.read_text(encoding="utf-8")
+                self.assertIn("mensaje de prueba rotativo", text)
+            finally:
+                for h in list(root_logger.handlers):
+                    root_logger.removeHandler(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                root_logger.setLevel(old_level)
+                for h in old_handlers:
+                    root_logger.addHandler(h)
+
+    def test_user_prefs_duck_range_concurrency_and_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "prefs.json"
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            prefs.update(immediate=True, duck_volume=5.0)
+            self.assertEqual(prefs.duck_volume, 5.0)
+            prefs.update(immediate=True, duck_volume=60.0)
+            self.assertEqual(prefs.duck_volume, 60.0)
+            prefs.update(immediate=True, duck_volume=1.0)
+            self.assertEqual(prefs.duck_volume, 5.0)
+            prefs.update(immediate=True, duck_volume=99.0)
+            self.assertEqual(prefs.duck_volume, 60.0)
+
+            def updater(idx: int) -> None:
+                prefs.update(immediate=False, music_volume=float(idx % 100))
+                if idx % 3 == 0:
+                    prefs.save_now()
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for f in [pool.submit(updater, i) for i in range(36)]:
+                    f.result()
+            prefs.save_now()
+
+            reloaded = user_prefs.UserPreferences(file_path=pfile)
+            self.assertEqual(reloaded.duck_volume, 60.0)
+            self.assertGreaterEqual(reloaded.music_volume, 0.0)
+            self.assertLessEqual(reloaded.music_volume, 100.0)
+
+    def test_user_prefs_invalid_quality_and_voice_rate_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "prefs_bad.json"
+            pfile.write_text(
+                json.dumps({"audio_quality": "INVALIDO", "voice_rate": "rapido"}),
+                encoding="utf-8",
+            )
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            self.assertIn(prefs.audio_quality, user_prefs.VALID_AUDIO_QUALITIES)
+            self.assertEqual(prefs.voice_rate, "+4%")
+
+            # En update(), valores inválidos se ignoran y los válidos se aplican
+            prefs.update(immediate=True, audio_quality="ULTRA_FAKE", voice_rate="+95%")
+            self.assertIn(prefs.audio_quality, user_prefs.VALID_AUDIO_QUALITIES)
+            self.assertEqual(prefs.voice_rate, "+4%")
+
+            prefs.update(immediate=True, audio_quality="lossless", voice_rate="+10%")
+            self.assertEqual(prefs.audio_quality, "LOSSLESS")
+            self.assertEqual(prefs.voice_rate, "+10%")
+
+
+if __name__ == "__main__":
+    unittest.main()

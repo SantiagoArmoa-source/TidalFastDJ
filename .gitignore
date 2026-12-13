@@ -1,0 +1,39 @@
+# Secretos, sesiones, reportes y memoria local
+.env
+session.json
+dj_memory.json
+track_cache.json
+user_prefs.json
+audit/
+REPORTE_*.md
+.hypothesis/
+voice_cache/
+cover_cache/
+logs/
+*.log
+
+# Python y runtime portable local
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.runtime/
+venv/
+env/
+
+# Archivos temporales de audio / DASH / DJ TTS
+*.mpd
+*.tmp
+temp_dj*.mp3
+
+# Empaquetado PyInstaller y Releases
+build/
+dist/
+TidalFastDJ_Portable/
+*.spec
+*.zip
+
+# Binarios nativos de libmpv (cada usuario descarga su build)
+libmpv-2.dll
+mpv-2.dll
+libs/*.dll
