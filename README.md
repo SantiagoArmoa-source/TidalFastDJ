@@ -77,8 +77,7 @@ EDGE_TTS_VOICE=pt-BR-FranciscaNeural
 
 ### 4. Ejecutar
 
-- **Interfaz PySide6 / Qt 6 (sin consola, recomendada):** doble clic en `run_app_qt.cmd` (o `.\python.cmd main_qt.py`)
-- **Interfaz PySide6 / Qt 6 (sin consola):** doble clic en `run_app_qt.cmd` o `run_app.cmd` (o `.\python.cmd main_qt.py`)
+- **Interfaz PySide6 / Qt 6 (sin consola):** doble clic en `run_app_qt.cmd` (o `.\python.cmd main_qt.py`)
 - **Tests automatizados (headless):** `.\run_tests.cmd`
 
 ---
@@ -102,10 +101,11 @@ EDGE_TTS_VOICE=pt-BR-FranciscaNeural
 
 TidalFast DJ carga automáticamente todos los archivos `.json` ubicados en la carpeta `skins/` (tanto en modo fuente como junto a `TidalFastDJ.exe`).
 
-1. Duplica cualquiera de los 3 skins incluidos:
+1. Duplica cualquiera de los 4 skins incluidos:
    - `skins/winamp_classic.json`
    - `skins/spotifast_dark.json`
    - `skins/cyber_amber.json`
+   - `skins/black_magenta.json`
 2. Guárdalo con un nuevo nombre, por ejemplo `skins/mi_tema.json`.
 3. Edita la paleta de colores, fuentes, relieve 3D o fondo personalizado:
 
