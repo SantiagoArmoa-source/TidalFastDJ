@@ -24,7 +24,7 @@ from typing import Any, Iterable, Optional
 
 from pydantic import BaseModel, Field
 
-from config import LazyModule, settings
+from config import LazyModule, normalize_gemini_model, settings
 from dj_memory import DJMemory, get_current_time_slot
 
 genai = LazyModule("google.genai")
@@ -122,7 +122,7 @@ def is_compatible_text_model(
     short = raw.split("/", 1)[1] if raw.lower().startswith("models/") else raw
     low = short.lower()
     norm = _normalize_model_id(short)
-    if low == "auto":
+    if normalize_gemini_model(short) == "auto":
         return False
     if "gemini" not in low and not low.startswith("gemma"):
         return False
@@ -219,8 +219,8 @@ def test_gemini_model(
     if not clean_key or clean_key == "your_gemini_api_key_here":
         return {"ok": False, "model": "", "status": "no_key", "detail": "GEMINI_API_KEY missing", "fallback_used": False}
 
-    spec = (model_spec or "auto").strip() or "auto"
-    is_auto = spec.lower() == "auto"
+    spec = normalize_gemini_model(model_spec)
+    is_auto = spec == "auto"
     base_pool = sort_gemini_text_models(available_models) if available_models else list(DEFAULT_PRIORITY_MODELS)
     if not base_pool:
         base_pool = list(DEFAULT_PRIORITY_MODELS)
@@ -593,8 +593,8 @@ class DJBrain:
         self._models: tuple[str, ...] = ()
         self.active_model: str = DEFAULT_PRIORITY_MODELS[0]
         self.fallback_active: bool = False
-        first = (primary_model or settings.gemini_model or "auto").strip()
-        self.set_primary_model(first)
+        raw_first = settings.gemini_model if primary_model is None else primary_model
+        self.set_primary_model(raw_first)
 
     def _rebuild_model_chain_unlocked(self) -> None:
         pool = list(self._discovered_models) if self._discovered_models else list(DEFAULT_PRIORITY_MODELS)
@@ -611,11 +611,11 @@ class DJBrain:
             self._models = tuple(ordered)
             self.active_model = self._configured_model
 
-    def set_primary_model(self, model_name: str) -> str:
+    def set_primary_model(self, model_name: Optional[str]) -> str:
         """Actualiza en vivo el modelo configurado (`auto` o manual) y limpia cooldowns."""
-        clean = (model_name or settings.gemini_model or "auto").strip() or "auto"
+        clean = normalize_gemini_model(settings.gemini_model if model_name is None else model_name)
         with self._lock:
-            self._configured_model = "auto" if clean.lower() == "auto" else clean
+            self._configured_model = clean
             self._cooldowns.clear()
             self._disabled_models.clear()
             self.fallback_active = False

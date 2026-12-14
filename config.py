@@ -61,10 +61,19 @@ else:
 
 LIBS_DIR: Path = BASE_DIR / "libs"
 ENV_FILE: Path = BASE_DIR / ".env"
-APP_VERSION: str = "1.0.0"
+APP_VERSION: str = "1.0.1"
 logger = logging.getLogger(__name__)
 _ENV_LOCK = threading.Lock()
 _WRITE_LOCK_STRIPES: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
+_AUTO_MODEL_ALIASES: frozenset[str] = frozenset({"auto", "auto (recomendado)", "auto (recommended)"})
+
+
+def normalize_gemini_model(value: Optional[str]) -> str:
+    """Normaliza `GEMINI_MODEL` convirtiendo vacío, espacios o etiquetas Auto a `'auto'`."""
+    clean = str(value or "").strip()
+    if not clean or clean.lower() in _AUTO_MODEL_ALIASES:
+        return "auto"
+    return clean
 
 # Carga .env desde la raíz del proyecto sin sobreescribir variables ya definidas en el sistema.
 load_dotenv(dotenv_path=ENV_FILE, override=False)
@@ -144,8 +153,7 @@ def load_config() -> AppConfig:
         libs_dir=LIBS_DIR,
         session_file=_resolve_path(session_raw, "session.json"),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-        or "gemini-3.5-flash-lite",
+        gemini_model=normalize_gemini_model(os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")),
         edge_tts_voice=os.getenv("EDGE_TTS_VOICE", "pt-BR-FranciscaNeural").strip()
         or "pt-BR-FranciscaNeural",
         tidal_preferred_quality=os.getenv("TIDAL_PREFERRED_QUALITY", "HI_RES_LOSSLESS").strip().upper(),
@@ -159,6 +167,8 @@ def save_env_setting(key: str, value: str) -> None:
     if not clean_key or any(ch in clean_key for ch in ("=", "\r", "\n", " ", "\t")):
         return
     clean_val = str(value).replace("\r", "").replace("\n", "").strip()
+    if clean_key == "GEMINI_MODEL":
+        clean_val = normalize_gemini_model(clean_val)
     os.environ[clean_key] = clean_val
 
     try:

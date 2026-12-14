@@ -129,6 +129,31 @@ class ConfigAndPrefsTests(unittest.TestCase):
             self.assertEqual(prefs.audio_quality, "LOSSLESS")
             self.assertEqual(prefs.voice_rate, "+10%")
 
+    def test_gemini_model_normalization_on_load_config_and_save(self) -> None:
+        old_val = os.environ.get("GEMINI_MODEL")
+        old_env = config.ENV_FILE
+        try:
+            for raw in ("", "   ", "auto", " AUTO ", "Auto (recommended)", "Auto (recomendado)"):
+                os.environ["GEMINI_MODEL"] = raw
+                self.assertEqual(config.load_config().gemini_model, "auto")
+                self.assertEqual(config.normalize_gemini_model(raw), "auto")
+
+            os.environ["GEMINI_MODEL"] = "  gemini-2.5-pro  "
+            self.assertEqual(config.load_config().gemini_model, "gemini-2.5-pro")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                env_path = Path(tmp) / ".env"
+                config.ENV_FILE = env_path
+                config.save_env_setting("GEMINI_MODEL", "Auto (recommended)")
+                self.assertEqual(os.environ["GEMINI_MODEL"], "auto")
+                self.assertIn("GEMINI_MODEL=auto\n", env_path.read_text(encoding="utf-8"))
+        finally:
+            config.ENV_FILE = old_env
+            if old_val is None:
+                os.environ.pop("GEMINI_MODEL", None)
+            else:
+                os.environ["GEMINI_MODEL"] = old_val
+
 
 if __name__ == "__main__":
     unittest.main()

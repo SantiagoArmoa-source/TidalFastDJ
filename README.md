@@ -1,4 +1,4 @@
-# TidalFast DJ v1.0.0
+# TidalFast DJ v1.0.1
 
 Reproductor de escritorio ultraligero (**PySide6 / Qt 6**, sin Electron ni Chromium) para **TIDAL** en alta fidelidad (**Hi-Res FLAC hasta 24-bit/192 kHz** con fallback automático a Lossless), con interfaz completa estilo **TIDAL Desktop**, consola retro **3-Deck AI DJ** estilo Winamp/SpotiFast, modo **Mini flotante (`1x/2x/4x` + Windowshade)**, skins intercambiables en vivo y **locutora DJ AI** con memoria a largo plazo (**Google Gemini** + **Microsoft Edge Neural TTS**).
 
@@ -29,7 +29,7 @@ Reproductor de escritorio ultraligero (**PySide6 / Qt 6**, sin Electron ni Chrom
 
 Si solo quieres usar la aplicación sin instalar Python ni dependencias, descarga el paquete portable desde **[GitHub Releases](https://github.com/SantiagoArmoa-source/TidalFastDJ/releases)**:
 
-1. Descarga **`TidalFastDJ_v1.0.0_Portable.zip`** y descomprime **todo** el contenido en una carpeta (no muevas `TidalFastDJ.exe` suelto fuera de su directorio, ya que necesita `_internal/`, `libs/`, `skins/` y `assets/`).
+1. Descarga **`TidalFastDJ_v1.0.1_Portable.zip`** y descomprime **todo** el contenido en una carpeta (no muevas `TidalFastDJ.exe` suelto fuera de su directorio, ya que necesita `_internal/`, `libs/`, `skins/` y `assets/`).
 2. Ejecuta **`TidalFastDJ.exe`** (no requiere instalar Python ni `libmpv` por separado).
 3. En el primer arranque, vincula tu cuenta de **TIDAL** mediante el enlace **OAuth** que se abrirá en tu navegador.
 4. **Opcional (para activar el DJ AI):** obtén una API key gratuita en **[Google AI Studio](https://aistudio.google.com/apikey)** (sin tarjeta ni plan pago; el modo `Auto` rota entre modelos gratuitos de Gemini/Gemma) y cárgala desde **Configuración → Cuenta y credenciales**.

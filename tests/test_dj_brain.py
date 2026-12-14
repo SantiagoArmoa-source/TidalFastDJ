@@ -431,6 +431,34 @@ class DJBrainTests(unittest.TestCase):
             self.assertGreaterEqual(len(plan.tracks), 1)
             self.assertEqual(plan.tracks[0].artist, "Daft Punk")
 
+    def test_dj_brain_and_test_gemini_model_normalize_auto_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+            for raw_auto in ("", "   ", "auto", "Auto (recommended)", "Auto (recomendado)"):
+                brain = dj_brain.DJBrain(mem, api_key="fake-offline-key", primary_model=raw_auto)
+                self.assertEqual(brain.configured_model, "auto")
+                self.assertEqual(brain.active_model, dj_brain.DEFAULT_PRIORITY_MODELS[0])
+                self.assertFalse(brain.fallback_active)
+
+                brain.set_primary_model("gemini-2.5-pro")
+                self.assertEqual(brain.configured_model, "gemini-2.5-pro")
+                brain.set_primary_model(raw_auto)
+                self.assertEqual(brain.configured_model, "auto")
+                self.assertFalse(brain.fallback_active)
+
+            called_models: list[str] = []
+
+            def fake_gen(*, model, contents, config):
+                called_models.append(model)
+                return SimpleNamespace(text="OK")
+
+            with patch("dj_brain.genai.Client") as mock_cli_cls:
+                mock_cli_cls.return_value.models.generate_content.side_effect = fake_gen
+                res = dj_brain.test_gemini_model("fake-key", "Auto (recommended)", auto_fallback=True)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["fallback_used"])
+            self.assertEqual(called_models, [dj_brain.DEFAULT_PRIORITY_MODELS[0]])
+
 
 if __name__ == "__main__":
     unittest.main()

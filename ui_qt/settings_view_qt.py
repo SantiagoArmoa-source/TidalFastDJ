@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from cache_manager import CACHE_KEYS, CacheStats, clear_target, compute_stats, default_targets, format_size
-from config import refresh_settings, save_env_setting, settings
+from config import normalize_gemini_model, refresh_settings, save_env_setting, settings
 from dj_brain import RECOMMENDED_GEMINI_MODELS, fetch_gemini_models, test_gemini_model
 from i18n import (
     SUPPORTED_LANGUAGES,
@@ -268,10 +268,7 @@ class SettingsViewWidget(QWidget):
 
         self.lbl_gemini_model = QLabel(tr("settings.gemini_model_label"))
         self.cmb_gemini_model = QComboBox()
-        self.cmb_gemini_model.setEditable(True)
-        self.cmb_gemini_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        if self.cmb_gemini_model.lineEdit() is not None:
-            self.cmb_gemini_model.lineEdit().setPlaceholderText(tr("settings.gemini_model_auto"))
+        self.cmb_gemini_model.setEditable(False)
         self._populate_gemini_models(list(RECOMMENDED_GEMINI_MODELS), select_model=settings.gemini_model)
         self.btn_refresh_gemini_models = make_button(
             "↻", obj_name="AccentButton", tooltip=tr("settings.gemini_model_refresh_tooltip"), slot=self.load_gemini_models_async
@@ -638,14 +635,14 @@ class SettingsViewWidget(QWidget):
 
         is_hidden = self.txt_gemini_key.echoMode() == QLineEdit.EchoMode.Password
         self.btn_toggle_key.setText(tr("settings.key_show") if is_hidden else tr("settings.key_hide"))
-        if self.cmb_gemini_model.lineEdit() is not None:
-            self.cmb_gemini_model.lineEdit().setPlaceholderText(tr("settings.gemini_model_auto"))
-        if self.cmb_gemini_model.count() > 0 and self.cmb_gemini_model.itemData(0) == "auto":
-            was_auto = self._selected_gemini_model_value() == "auto"
+        prev_model = self._selected_gemini_model_value()
+        auto_idx = self.cmb_gemini_model.findData("auto")
+        if auto_idx >= 0:
             with _blocked_signals(self.cmb_gemini_model):
-                self.cmb_gemini_model.setItemText(0, tr("settings.gemini_model_auto"))
-                if was_auto:
-                    self.cmb_gemini_model.setCurrentIndex(0)
+                self.cmb_gemini_model.setItemText(auto_idx, tr("settings.gemini_model_auto"))
+                target_idx = self.cmb_gemini_model.findData(prev_model)
+                if target_idx >= 0:
+                    self.cmb_gemini_model.setCurrentIndex(target_idx)
 
         snap = self._resolve_snapshot(None)
         if snap:
@@ -725,12 +722,12 @@ class SettingsViewWidget(QWidget):
         )
 
         cur_key = str(data.get("gemini_api_key", settings.gemini_api_key) or "")
-        cur_model = str(data.get("gemini_model", settings.gemini_model) or "gemini-3.5-flash-lite").strip()
+        raw_model = data["gemini_model"] if "gemini_model" in data else settings.gemini_model
+        cur_model = normalize_gemini_model(raw_model)
         if not self.txt_gemini_key.hasFocus():
             with _blocked_signals(self.txt_gemini_key):
                 self.txt_gemini_key.setText(cur_key)
-        model_edit = self.cmb_gemini_model.lineEdit()
-        if not (self.cmb_gemini_model.hasFocus() or (model_edit is not None and model_edit.hasFocus())):
+        if not self.cmb_gemini_model.hasFocus():
             self._ensure_gemini_model_selected(cur_model)
         with _blocked_signals(self.chk_gemini_fallback):
             self.chk_gemini_fallback.setChecked(bool(data.get("gemini_auto_fallback", True)))
@@ -795,12 +792,14 @@ class SettingsViewWidget(QWidget):
 
     @staticmethod
     def _is_auto_label(text: str) -> bool:
-        low = (text or "").strip().lower()
-        return not low or low in {"auto", "auto (recomendado)", "auto (recommended)", tr("settings.gemini_model_auto").lower()}
+        clean = (text or "").strip()
+        return normalize_gemini_model(clean) == "auto" or clean.lower() == tr("settings.gemini_model_auto").lower()
 
     def _selected_gemini_model_value(self) -> str:
-        txt = self.cmb_gemini_model.currentText().strip()
-        return "auto" if self._is_auto_label(txt) else txt
+        data = self.cmb_gemini_model.currentData()
+        if data is not None and str(data).strip():
+            return normalize_gemini_model(str(data))
+        return normalize_gemini_model(self.cmb_gemini_model.currentText())
 
     def _resolve_api_key(self) -> Optional[str]:
         api_key = self.txt_gemini_key.text().strip() or settings.gemini_api_key
@@ -816,9 +815,11 @@ class SettingsViewWidget(QWidget):
         select_model: Optional[str] = None,
         include_recommended: bool = True,
     ) -> None:
-        raw_target = (select_model if select_model is not None else self._selected_gemini_model_value()).strip()
-        is_auto = self._is_auto_label(raw_target)
-        target = "auto" if is_auto else raw_target
+        raw_target = select_model if select_model is not None else self._selected_gemini_model_value()
+        target = normalize_gemini_model(raw_target)
+        is_auto = target == "auto" or self._is_auto_label(raw_target)
+        if is_auto:
+            target = "auto"
 
         ordered: list[str] = []
         seen: set[str] = {"auto"}
@@ -826,7 +827,7 @@ class SettingsViewWidget(QWidget):
         if include_recommended or not base_models:
             base_models = base_models + list(RECOMMENDED_GEMINI_MODELS)
         for cand in ([] if is_auto else [target]) + base_models:
-            clean = (cand or "").strip()
+            clean = normalize_gemini_model(cand)
             if clean and clean.lower() not in seen:
                 seen.add(clean.lower())
                 ordered.append(clean)
@@ -844,21 +845,24 @@ class SettingsViewWidget(QWidget):
                 if idx >= 0:
                     self.cmb_gemini_model.setCurrentIndex(idx)
                 else:
-                    self.cmb_gemini_model.setCurrentText(target)
+                    self.cmb_gemini_model.addItem(target, target)
+                    self.cmb_gemini_model.setCurrentIndex(self.cmb_gemini_model.count() - 1)
 
     def _ensure_gemini_model_selected(self, model_name: str) -> None:
-        clean = (model_name or "").strip() or "auto"
+        clean = normalize_gemini_model(model_name)
         with _blocked_signals(self.cmb_gemini_model):
-            if self._is_auto_label(clean):
-                if self.cmb_gemini_model.count() == 0 or self.cmb_gemini_model.itemData(0) != "auto":
+            if clean == "auto" or self._is_auto_label(model_name):
+                idx = self.cmb_gemini_model.findData("auto")
+                if idx < 0:
                     self.cmb_gemini_model.insertItem(0, tr("settings.gemini_model_auto"), "auto")
-                self.cmb_gemini_model.setCurrentIndex(0)
+                    idx = 0
+                self.cmb_gemini_model.setCurrentIndex(idx)
                 return
             idx = self.cmb_gemini_model.findData(clean)
             if idx < 0:
                 idx = self.cmb_gemini_model.findText(clean, Qt.MatchFlag.MatchFixedString)
             if idx < 0:
-                insert_pos = 1 if (self.cmb_gemini_model.count() > 0 and self.cmb_gemini_model.itemData(0) == "auto") else 0
+                insert_pos = 1 if self.cmb_gemini_model.findData("auto") == 0 else 0
                 self.cmb_gemini_model.insertItem(insert_pos, clean, clean)
                 idx = insert_pos
             self.cmb_gemini_model.setCurrentIndex(idx)

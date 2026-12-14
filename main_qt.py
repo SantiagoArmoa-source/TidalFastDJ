@@ -22,7 +22,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from audio_engine import AudioEngine, MpvLibraryNotFoundError
-from config import BASE_DIR, refresh_settings, save_env_setting, settings
+from config import BASE_DIR, normalize_gemini_model, refresh_settings, save_env_setting, settings
 from dj_brain import BrainConfigError, DJBrain
 from dj_memory import DJMemory
 from dj_session import CuratedBlock, DJSession
@@ -579,7 +579,7 @@ class TidalFastQtApp:
                 self.brain = DJBrain(
                     self.memory,
                     api_key=api_key or settings.gemini_api_key,
-                    primary_model=model or settings.gemini_model,
+                    primary_model=normalize_gemini_model(model or settings.gemini_model),
                     auto_fallback=getattr(self.prefs, "gemini_auto_fallback", True),
                     available_models=self._discovered_gemini_models or None,
                     language=getattr(self.prefs, "language", "es"),

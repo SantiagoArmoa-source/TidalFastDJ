@@ -595,11 +595,13 @@ class QtUIV2Tests(unittest.TestCase):
             try:
                 sv = win.settings_view
                 self.assertIsInstance(sv.cmb_gemini_model, QComboBox)
-                self.assertTrue(sv.cmb_gemini_model.isEditable())
+                self.assertFalse(sv.cmb_gemini_model.isEditable())
 
                 # Conserva y selecciona automáticamente el modelo personalizado del snapshot/.env
                 sv.refresh_from_snapshot()
                 self.assertEqual(sv.cmb_gemini_model.currentText(), "gemini-custom-preview")
+                self.assertEqual(sv.cmb_gemini_model.currentData(), "gemini-custom-preview")
+                self.assertEqual(sv._selected_gemini_model_value(), "gemini-custom-preview")
 
                 # Caso API key vacía manejado limpiamente
                 sv.txt_gemini_key.setText("")
@@ -1187,10 +1189,13 @@ class QtUIV2Tests(unittest.TestCase):
         win = TidalFastQtWindow(skin_manager=SkinManager(), callbacks=cb, enable_tray=False)
         try:
             sv = win.settings_view
+            self.assertFalse(sv.cmb_gemini_model.isEditable())
             sv.refresh_from_snapshot()
             self.assertEqual(sv.cmb_gemini_model.itemData(0), "auto")
             self.assertEqual(sv.cmb_gemini_model.currentIndex(), 0)
+            self.assertEqual(sv.cmb_gemini_model.currentData(), "auto")
             self.assertEqual(sv.cmb_gemini_model.currentText(), "Auto (recomendado)")
+            self.assertEqual(sv._selected_gemini_model_value(), "auto")
             self.assertIn("Auto → gemini-3.5-flash-lite", sv.stats_label.text())
             self.assertIn("Conectado · DemoUser", sv.lbl_tidal_status.text())
 
@@ -1203,7 +1208,7 @@ class QtUIV2Tests(unittest.TestCase):
                 mock_save.assert_any_call("GEMINI_MODEL", "auto")
             self.assertEqual(saved[-1], ("fake-key", "auto"))
 
-            # Botón Probar en segundo plano mockeado
+            # Botón Probar en segundo plano mockeado recibe "auto" (no la etiqueta traducida)
             fake_test_res = {
                 "ok": True,
                 "model": "gemini-3.5-flash-lite",
@@ -1211,7 +1216,7 @@ class QtUIV2Tests(unittest.TestCase):
                 "detail": "",
                 "fallback_used": False,
             }
-            with patch("ui_qt.settings_view_qt.test_gemini_model", return_value=fake_test_res):
+            with patch("ui_qt.settings_view_qt.test_gemini_model", return_value=fake_test_res) as mock_test:
                 sv.btn_test_gemini_model.click()
                 ok = _wait_until(
                     self._app,
@@ -1219,17 +1224,51 @@ class QtUIV2Tests(unittest.TestCase):
                     and sv.btn_test_gemini_model.isEnabled(),
                 )
                 self.assertTrue(ok)
+                self.assertEqual(mock_test.call_args.args[1], "auto")
 
             # Toggle checkbox de respaldo automático
             sv.chk_gemini_fallback.setChecked(False)
             self.assertEqual(fb_events, [False])
 
             # Cambio a inglés actualiza Auto (recommended), Test, y TIDAL Connected en vivo
-            win.set_language("en", notify=False)
-            self._app.processEvents()
-            self.assertEqual(sv.cmb_gemini_model.currentText(), "Auto (recommended)")
-            self.assertEqual(sv.btn_test_gemini_model.text(), "Test")
-            self.assertIn("Connected · DemoUser", sv.lbl_tidal_status.text())
+            # conservando itemData == "auto" sin disparar fallbacks espurios
+            with tempfile.TemporaryDirectory() as tmp:
+                mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+                brain = dj_brain.DJBrain(mem, api_key="fake-key", primary_model="auto")
+                cb.on_credentials_saved = lambda _k, m: brain.set_primary_model(m)
+
+                win.set_language("en", notify=False)
+                self._app.processEvents()
+                self.assertEqual(sv.cmb_gemini_model.currentIndex(), 0)
+                self.assertEqual(sv.cmb_gemini_model.currentData(), "auto")
+                self.assertEqual(sv.cmb_gemini_model.currentText(), "Auto (recommended)")
+                self.assertEqual(sv._selected_gemini_model_value(), "auto")
+                self.assertEqual(sv.btn_test_gemini_model.text(), "Test")
+                self.assertIn("Connected · DemoUser", sv.lbl_tidal_status.text())
+
+                with (
+                    patch("ui_qt.settings_view_qt.save_env_setting") as mock_save,
+                    patch("ui_qt.settings_view_qt.refresh_settings"),
+                ):
+                    sv._save_credentials()
+                    mock_save.assert_any_call("GEMINI_MODEL", "auto")
+                self.assertEqual(brain.configured_model, "auto")
+                self.assertFalse(brain.fallback_active)
+
+                # Alternar de vuelta a español conserva selección tanto en Auto como en modelo específico
+                win.set_language("es", notify=False)
+                self._app.processEvents()
+                self.assertEqual(sv.cmb_gemini_model.currentData(), "auto")
+                self.assertEqual(sv.cmb_gemini_model.currentText(), "Auto (recomendado)")
+
+                idx_preset = sv.cmb_gemini_model.findData("gemini-3.1-flash-lite")
+                self.assertGreater(idx_preset, 0)
+                sv.cmb_gemini_model.setCurrentIndex(idx_preset)
+                win.set_language("en", notify=False)
+                self._app.processEvents()
+                self.assertEqual(sv.cmb_gemini_model.currentData(), "gemini-3.1-flash-lite")
+                self.assertEqual(sv._selected_gemini_model_value(), "gemini-3.1-flash-lite")
+                self.assertEqual(sv.cmb_gemini_model.itemText(0), "Auto (recommended)")
         finally:
             i18n.set_language("es")
             win.close()
