@@ -3,15 +3,18 @@
 ## [1.0.1] - 2026-12-14
 
 ### Novedades y Mejoras
+- **Selector cerrado `GEMINI_MODEL` y modo Auto:** desplegable no editable (`setEditable(False)`) en **Configuración → Cuenta y credenciales** que preserva el identificador interno (`itemData`, como `"auto"`), normaliza etiquetas Auto en backend (`config.py`, `dj_brain.py`) e integra modelos personalizados existentes en `.env`.
+- **Licencias de terceros y créditos:** documentación completa en `THIRD_PARTY_LICENSES.txt` (cubriendo `tidalapi`, `PySide6`, `libmpv`, `edge-tts` y `google-genai`), sección bilingüe de créditos y aviso legal en `README.md` e inclusión automática en el paquete portable.
+- **Versión y empaquetado:** actualización de metadatos de la aplicación y enlaces de descarga portable a `v1.0.1`.
+
+## [1.0.0] - 2026-12-12
+
+### Novedades y Funcionalidades
 - **Vista dedicada de Configuración (`ui_qt/settings_view_qt.py`):** apartados organizados para Cuenta y credenciales, Sonido y EQ de 10 bandas, Apariencia, Gestión de caché y Voces TTS.
-- **Selector cerrado `GEMINI_MODEL` y modo Auto:** desplegable no editable (`setEditable(False)`) que preserva el identificador interno (`itemData`, como `"auto"`), normaliza etiquetas Auto en backend (`config.py`, `dj_brain.py`) e integra modelos personalizados existentes en `.env`.
 - **Feed "Para ti" personalizado:** inicio adaptado al historial musical del usuario con carruseles de álbumes, mixes y temas recomendados.
 - **Precarga en RAM (~10s):** buffer anticipado de la siguiente pista para transiciones sin pausas ni escritura innecesaria en disco.
 - **Comportamiento de ventana estilo Discord:** opción configurable de minimizar/cerrar a la bandeja del sistema (`Tray`).
 - **Soporte bilingüe ES/EN en vivo:** traducción dinámica completa mediante `i18n.py` y `retranslate_ui()`.
-- **Licencias de terceros:** documentación completa en `THIRD_PARTY_LICENSES.txt` e inclusión automática en el paquete portable.
-
-## [1.0.0] - 2026-12-12
 
 ### Estabilidad y Arquitectura
 - **Interfaz PySide6 (Qt 6) estabilizada (`main_qt.py`, `ui_qt/`):** vistas virtualizadas (`QListView` / `QTableView`), widgets pintados con `QPainter`, puente thread-safe `UIBridge` por señales Qt y bandeja del sistema `QSystemTrayIcon`.
