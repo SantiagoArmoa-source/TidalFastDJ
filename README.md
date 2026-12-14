@@ -160,4 +160,37 @@ El directorio resultante `dist/TidalFastDJ/` (y `TidalFastDJ_Portable/`) contien
 - `TidalFastDJ.exe` (inicia sin ventana de consola)
 - `libs/libmpv-2.dll`
 - `skins/` (editable por el usuario en cualquier momento)
+- `LICENSE` y `THIRD_PARTY_LICENSES.txt` (en la raíz de `TidalFastDJ_Portable/`)
 - `.env.example` por defecto (o tus credenciales, memoria y cachés si pasaste `--include-secrets`)
+
+---
+
+## Acknowledgments & Disclaimer / Créditos y Aviso Legal
+
+### English
+
+**TidalFast DJ** is distributed under the **MIT License** (see [LICENSE](LICENSE)). It builds upon and dynamically links or bundles open-source third-party libraries that retain their respective licenses:
+
+- **[tidalapi](https://github.com/tamland/python-tidal)** — GNU Lesser General Public License v3.0 (**LGPL-3.0**)
+- **[PySide6 / Qt for Python](https://pyside.org)** — GNU Lesser General Public License v3.0 (**LGPL-3.0**)
+- **[libmpv / mpv](https://github.com/mpv-player/mpv)** — GNU Lesser General Public License v2.1+ (**LGPL-2.1+**, or GPL-2.0+ depending on binary build flags)
+- **[edge-tts](https://github.com/rany2/edge-tts)** — GNU Lesser General Public License v3.0 (**LGPL-3.0**)
+- **[google-genai](https://github.com/googleapis/python-genai)** — Apache License 2.0 (**Apache-2.0**)
+
+For the complete inventory of packaged dependencies, copyright notices, and full license texts (LGPL-3.0, GPL-3.0, LGPL-2.1, Apache-2.0, MIT, BSD, MPL-2.0, PSF-2.0), see [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
+
+> **Disclaimer:** TidalFast DJ is an independent, unofficial desktop client. It is not affiliated with, endorsed by, or sponsored by TIDAL or Block, Inc. All trademarks and service marks belong to their respective owners.
+
+### Español
+
+**TidalFast DJ** se distribuye bajo la licencia **MIT** (ver [LICENSE](LICENSE)). El proyecto utiliza, enlaza dinámicamente o empaqueta librerías de terceros de código abierto que conservan sus propias licencias:
+
+- **[tidalapi](https://github.com/tamland/python-tidal)** — GNU Lesser General Public License v3.0 (**LGPL-3.0**)
+- **[PySide6 / Qt for Python](https://pyside.org)** — GNU Lesser General Public License v3.0 (**LGPL-3.0**)
+- **[libmpv / mpv](https://github.com/mpv-player/mpv)** — GNU Lesser General Public License v2.1+ (**LGPL-2.1+**, o GPL-2.0+ según los flags de compilación del binario)
+- **[edge-tts](https://github.com/rany2/edge-tts)** — GNU Lesser General Public License v3.0 (**LGPL-3.0**)
+- **[google-genai](https://github.com/googleapis/python-genai)** — Apache License 2.0 (**Apache-2.0**)
+
+Para consultar el inventario completo de dependencias empaquetadas, avisos de copyright y textos íntegros de las licencias (LGPL-3.0, GPL-3.0, LGPL-2.1, Apache-2.0, MIT, BSD, MPL-2.0, PSF-2.0), consulta [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
+
+> **Aviso Legal:** TidalFast DJ es un cliente de escritorio independiente y no oficial. No está afiliado, respaldado ni patrocinado por TIDAL ni por Block, Inc. Todas las marcas registradas pertenecen a sus respectivos propietarios.

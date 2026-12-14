@@ -29,6 +29,22 @@ class UIAndPackagingTests(unittest.TestCase):
             (".env.example", ".env", "session.json"),
         )
 
+    def test_third_party_licenses_and_portable_packaging(self) -> None:
+        licenses_path = ROOT / "THIRD_PARTY_LICENSES.txt"
+        self.assertTrue(licenses_path.is_file(), "THIRD_PARTY_LICENSES.txt debe existir en la raíz")
+        content = licenses_path.read_text(encoding="utf-8")
+        self.assertGreater(len(content), 20_000)
+        self.assertIn("GNU LESSER GENERAL PUBLIC LICENSE", content)
+        self.assertIn("Version 3, 29 June 2007", content)
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", content)
+        self.assertIn("Version 2.1, February 1999", content)
+        self.assertIn("Apache License", content)
+        self.assertIn("libmpv-2.dll", content)
+
+        portable_docs = build_exe.get_portable_doc_files()
+        self.assertIn("LICENSE", portable_docs)
+        self.assertIn("THIRD_PARTY_LICENSES.txt", portable_docs)
+
 
 if __name__ == "__main__":
     unittest.main()

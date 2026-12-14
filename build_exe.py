@@ -131,6 +131,11 @@ def get_extra_root_files(include_secrets: bool) -> tuple[str, ...]:
     return (".env.example",)
 
 
+def get_portable_doc_files() -> tuple[str, ...]:
+    """Devuelve la documentación y licencias que se copian en la raíz de `TidalFastDJ_Portable/`."""
+    return ("README.md", "LICENSE", "THIRD_PARTY_LICENSES.txt")
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Empaqueta TidalFast DJ en un directorio con PyInstaller (--onedir --windowed)."
@@ -312,9 +317,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         if portable_dir.exists():
             shutil.rmtree(portable_dir)
         shutil.copytree(DIST_APP_DIR, portable_dir)
-        readme_src = BASE_DIR / "README.md"
-        if readme_src.is_file():
-            shutil.copy2(readme_src, portable_dir / "README.md")
+        for doc_name in get_portable_doc_files():
+            doc_src = BASE_DIR / doc_name
+            if doc_src.is_file():
+                shutil.copy2(doc_src, portable_dir / doc_name)
 
         if include_secrets:
             for data_file in (".env", "session.json", "dj_memory.json", "track_cache.json", "user_prefs.json"):
@@ -353,6 +359,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "  - libs/libmpv-2.dll (motor de audio Hi-Res FLAC + EQ)\n"
         "  - skins/ (temas editables JSON)\n"
         "  - assets/tidalfast.ico\n"
+        "  - LICENSE y THIRD_PARTY_LICENSES.txt (licencia MIT y avisos de terceros)\n"
         f"{config_lines}",
         encoding="utf-8",
     )
