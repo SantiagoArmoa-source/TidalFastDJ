@@ -1,4 +1,4 @@
-"""Paquete de utilidades y callbacks compartidos de TidalFast DJ (100% independiente de Tkinter)."""
+"""Paquete de utilidades y callbacks compartidos de TidalFast DJ."""
 
 from __future__ import annotations
 

@@ -1,5 +1,6 @@
 # Secretos, sesiones, reportes y memoria local
 .env
+!.env.example
 session.json
 dj_memory.json
 track_cache.json
@@ -26,10 +27,13 @@ env/
 *.tmp
 temp_dj*.mp3
 
-# Empaquetado PyInstaller y Releases
+# Empaquetado Nuitka, PyInstaller y Releases
 build/
 dist/
 TidalFastDJ_Portable/
+*.build/
+*.dist/
+*.onefile-build/
 *.spec
 *.zip
 

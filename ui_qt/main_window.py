@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from config import APP_VERSION
 from i18n import (
     localize_home_title,
     localize_quality_option,
@@ -991,7 +992,7 @@ class TidalFastQtWindow(QMainWindow):
         if not enable_tray or not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(self._app_icon, self)
-        tray.setToolTip(f"{tr('app.title')} v1.0.0")
+        tray.setToolTip(f"{tr('app.title')} v{APP_VERSION}")
         menu = QMenu(self)
         tray_spec: tuple[Optional[tuple[str, Callable[[], None]]], ...] = (
             ("tray.open", self._do_restore_from_tray),
@@ -2022,7 +2023,7 @@ class TidalFastQtWindow(QMainWindow):
             w.setToolTip(tr(key))
 
         if self.tray_icon is not None:
-            self.tray_icon.setToolTip(f"{tr('app.title')} v1.0.0")
+            self.tray_icon.setToolTip(f"{tr('app.title')} v{APP_VERSION}")
             for key, act in self._tray_actions.items():
                 act.setText(tr(key))
 

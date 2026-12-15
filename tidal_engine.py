@@ -45,22 +45,6 @@ NAV_CACHE_TTL_SECONDS: float = 180.0
 HOME_CACHE_TTL_SECONDS: float = 30 * 60.0
 EXPIRY_REFRESH_MARGIN_SECONDS: float = 120.0
 
-_HOME_TITLE_ES_MAP: dict[str, str] = {
-    "suggested for you": "Sugerido para vos",
-    "recommended for you": "Recomendado para vos",
-    "recently played": "Escuchado recientemente",
-    "mixes for you": "Mixes para vos",
-    "my mixes": "Tus mixes",
-    "new releases": "Nuevos lanzamientos",
-    "new albums": "Álbumes nuevos",
-    "new tracks": "Temas nuevos",
-    "popular albums": "Álbumes populares",
-    "because you listened to": "Porque escuchaste",
-    "for you": "Para ti",
-    "rising": "En ascenso",
-    "staff picks": "Selección editorial",
-}
-
 _TRASH_KEYWORDS: tuple[str, ...] = (
     "karaoke",
     "tribute",

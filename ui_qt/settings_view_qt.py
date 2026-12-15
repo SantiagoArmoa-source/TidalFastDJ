@@ -80,6 +80,21 @@ SETTINGS_SECTIONS: tuple[tuple[str, str], ...] = (
 
 _BUILTIN_VOICE_IDS: frozenset[str] = frozenset(vid.lower() for vid, _, _ in AVAILABLE_VOICES)
 
+_BUILTIN_SKIN_DESC_KEYS: dict[str, str] = {
+    "winamp_classic": "settings.skin_desc.winamp_classic",
+    "spotifast_dark": "settings.skin_desc.spotifast_dark",
+    "cyber_amber": "settings.skin_desc.cyber_amber",
+    "black_magenta": "settings.skin_desc.black_magenta",
+}
+
+
+def _skin_description_text(skin: Skin) -> str:
+    """Devuelve la descripción traducida para los 4 skins integrados o el campo del JSON externo."""
+    key = _BUILTIN_SKIN_DESC_KEYS.get(skin.skin_id)
+    if key is not None:
+        return tr(key)
+    return skin.description or tr("settings.skin_default_desc", name=skin.name)
+
 
 @contextmanager
 def _blocked_signals(widget: Any) -> Iterator[None]:
@@ -411,6 +426,7 @@ class SettingsViewWidget(QWidget):
         self.skin_cards_grid.setContentsMargins(0, 0, 0, 0)
         self.skin_cards_grid.setSpacing(8)
         self.skin_buttons: dict[str, QPushButton] = {}
+        self.skin_desc_labels: dict[str, QLabel] = {}
         s_lay.addWidget(self.skin_cards_container)
 
         self.btn_reload_skins = make_button(tr("settings.skins_reload"), slot=self._ui._reload_skins_folder)
@@ -656,6 +672,7 @@ class SettingsViewWidget(QWidget):
         self._populate_quality_combo(str(self.cmb_quality.currentData() or self._ui.active_quality()))
         self.eq_widget.retranslate_ui()
         self.sync_language(get_language())
+        self._retranslate_skin_descriptions()
         self._sync_bg_controls()
 
         for key in CACHE_KEYS:
@@ -1043,6 +1060,7 @@ class SettingsViewWidget(QWidget):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.skin_buttons.clear()
+        self.skin_desc_labels.clear()
 
         active_id = self._ui.skins.active_skin.skin_id
         for idx, skin in enumerate(self._ui.skins.list_skins()):
@@ -1067,8 +1085,17 @@ class SettingsViewWidget(QWidget):
             c_lay.addWidget(btn)
             self.skin_buttons[skin.skin_id] = btn
 
-            c_lay.addWidget(_muted_label(skin.description or tr("settings.skin_default_desc", name=skin.name), wrap=True))
+            lbl_desc = _muted_label(_skin_description_text(skin), wrap=True)
+            c_lay.addWidget(lbl_desc)
+            self.skin_desc_labels[skin.skin_id] = lbl_desc
             self.skin_cards_grid.addWidget(card, idx // 2, idx % 2)
+
+    def _retranslate_skin_descriptions(self) -> None:
+        skins_by_id = {skin.skin_id: skin for skin in self._ui.skins.list_skins()}
+        for sid, lbl in self.skin_desc_labels.items():
+            skin = skins_by_id.get(sid)
+            if skin is not None:
+                lbl.setText(_skin_description_text(skin))
 
     def _sync_bg_controls(self) -> None:
         custom = self._ui.skins.custom_bg_image

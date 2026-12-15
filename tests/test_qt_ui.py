@@ -809,6 +809,62 @@ class QtUIV2Tests(unittest.TestCase):
             i18n.set_language("es")
             win.close()
 
+    def test_builtin_skin_descriptions_retranslate_live_and_preserve_custom_json(self) -> None:
+        import json
+        import shutil
+        from ui_qt.main_window import TidalFastQtWindow
+
+        builtin_ids = ("winamp_classic", "spotifast_dark", "cyber_amber", "black_magenta")
+        for sid in builtin_ids:
+            key = f"settings.skin_desc.{sid}"
+            self.assertIn(key, i18n.TRANSLATIONS["es"])
+            self.assertIn(key, i18n.TRANSLATIONS["en"])
+            self.assertNotEqual(i18n.TRANSLATIONS["es"][key], i18n.TRANSLATIONS["en"][key])
+
+        with tempfile.TemporaryDirectory(prefix="tf_skins_i18n_") as tmp:
+            skins_dir = Path(tmp) / "skins"
+            shutil.copytree(ROOT / "skins", skins_dir)
+            custom_desc = "Tema externo personalizado de prueba"
+            (skins_dir / "custom_neon.json").write_text(
+                json.dumps(
+                    {
+                        "name": "Custom Neon",
+                        "author": "Tester",
+                        "description": custom_desc,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            i18n.set_language("es")
+            win = TidalFastQtWindow(
+                skin_manager=SkinManager(skins_dir=skins_dir),
+                callbacks=_make_noop_callbacks(),
+                enable_tray=False,
+            )
+            try:
+                labels = win.settings_view.skin_desc_labels
+                for sid in builtin_ids:
+                    self.assertEqual(labels[sid].text(), i18n.TRANSLATIONS["es"][f"settings.skin_desc.{sid}"])
+                self.assertEqual(labels["custom_neon"].text(), custom_desc)
+
+                # Cambiar a inglés en vivo: los 4 integrados se traducen; el externo conserva su JSON
+                win.set_language("en", notify=False)
+                self._app.processEvents()
+                for sid in builtin_ids:
+                    self.assertEqual(labels[sid].text(), i18n.TRANSLATIONS["en"][f"settings.skin_desc.{sid}"])
+                self.assertEqual(labels["custom_neon"].text(), custom_desc)
+
+                # Volver a español en vivo
+                win.set_language("es", notify=False)
+                self._app.processEvents()
+                for sid in builtin_ids:
+                    self.assertEqual(labels[sid].text(), i18n.TRANSLATIONS["es"][f"settings.skin_desc.{sid}"])
+                self.assertEqual(labels["custom_neon"].text(), custom_desc)
+            finally:
+                i18n.set_language("es")
+                win.close()
+
     def test_windowshade_single_row_no_overlap_hides_topbar_and_restores_all_modes(self) -> None:
         from ui_qt.main_window import (
             MIN_FULL_HEIGHT,

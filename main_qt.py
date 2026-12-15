@@ -1,8 +1,8 @@
-"""Punto de entrada principal de TidalFast AI DJ v1.0.0 (PySide6 / Qt 6).
+"""Punto de entrada principal de TidalFast AI DJ (PySide6 / Qt 6).
 
-Reutiliza 100% del backend de v1.0.0 (`audio_engine`, `tidal_engine`, `dj_brain`,
-`dj_memory`, `dj_session`, `voice_engine`, `user_prefs`, `skin_manager`, `config`)
-manteniendo intacta la versión Tkinter original.
+Orquesta la interfaz de escritorio PySide6 con el backend de audio, TIDAL e IA
+(`audio_engine`, `tidal_engine`, `dj_brain`, `dj_memory`, `dj_session`,
+`voice_engine`, `user_prefs`, `skin_manager`, `config`).
 """
 
 from __future__ import annotations

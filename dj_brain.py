@@ -44,8 +44,7 @@ DEFAULT_PRIORITY_MODELS: tuple[str, ...] = (
     "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
 )
-# Alias retrocompatible
-GEMINI_MODEL_POOL: tuple[str, ...] = DEFAULT_PRIORITY_MODELS
+# Alias retrocompatible usado en Settings
 RECOMMENDED_GEMINI_MODELS: tuple[str, ...] = DEFAULT_PRIORITY_MODELS
 
 _PRIORITY_PREFIXES: tuple[str, ...] = (

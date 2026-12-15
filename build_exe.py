@@ -1,9 +1,11 @@
-"""Script de empaquetado de TidalFast DJ en un solo directorio (PyInstaller --onedir).
+"""Script de empaquetado de TidalFast DJ en un solo directorio (Nuitka --standalone / PyInstaller --onedir).
 
-Genera `dist/TidalFastDJ/TidalFastDJ.exe` listo para abrir sin consola, incluyendo:
+Genera `TidalFastDJ_Portable/TidalFastDJ.exe` listo para abrir sin consola, incluyendo:
 - `libs/libmpv-2.dll`
 - `skins/*.json` (editables por el usuario)
-- `.env.example` (y copia `.env` / `session.json` locales si existen para uso inmediato)
+- `assets/tidalfast.ico`
+- `.env.example`, `README.md`, `LICENSE`, `THIRD_PARTY_LICENSES.txt` y `LEEME_PORTABLE.txt`
+- (opcional con `--include-secrets`: `.env`, `session.json`, memoria y cachés locales)
 """
 
 from __future__ import annotations
@@ -20,15 +22,50 @@ from config import APP_VERSION
 
 BASE_DIR = Path(__file__).resolve().parent
 DIST_APP_DIR = BASE_DIR / "dist" / "TidalFastDJ"
+NUITKA_BUILD_DIR = BASE_DIR / "build" / "nuitka"
+
+COMPANY_NAME = "Santiago Armoa"
+PRODUCT_NAME = "TidalFast DJ"
+FILE_DESCRIPTION = "TidalFast DJ - Desktop TIDAL Player"
+COPYRIGHT_TEXT = "Copyright (c) 2026 Santiago Armoa (MIT License)"
+
+NUITKA_INCLUDE_MODULES: tuple[str, ...] = (
+    "tidalapi",
+    "google.genai",
+    "edge_tts",
+    "requests",
+)
+
+NUITKA_BYTECODE_MODULES: tuple[str, ...] = (
+    "google.genai.types",
+)
+
+NUITKA_NOFOLLOW_IMPORTS: tuple[str, ...] = (
+    "tkinter",
+    "_tkinter",
+    "PIL.ImageTk",
+    "hypothesis",
+    "pytest",
+)
+
+
+def get_windows_version_tuple(version: str = APP_VERSION) -> tuple[int, int, int, int]:
+    """Convierte `APP_VERSION` (`X.Y.Z`) a tupla de 4 enteros `(X, Y, Z, 0)`."""
+    parts = [int(p) for p in version.split(".") if p.isdigit()]
+    while len(parts) < 4:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2], parts[3])
+
+
+def get_windows_version_str(version: str = APP_VERSION) -> str:
+    """Devuelve la versión en formato Windows `X.Y.Z.0`."""
+    return ".".join(str(x) for x in get_windows_version_tuple(version))
 
 
 def _write_windows_version_file(target_dir: Path) -> Path:
     """Genera un archivo de metadatos de versión Windows (PE) para PyInstaller."""
-    parts = [int(p) for p in APP_VERSION.split(".") if p.isdigit()]
-    while len(parts) < 4:
-        parts.append(0)
-    v_tuple = tuple(parts[:4])
-    ver_str = ".".join(str(x) for x in v_tuple)
+    v_tuple = get_windows_version_tuple(APP_VERSION)
+    ver_str = get_windows_version_str(APP_VERSION)
     target_dir.mkdir(parents=True, exist_ok=True)
     ver_file = target_dir / "version_info.txt"
     ver_file.write_text(
@@ -49,13 +86,14 @@ VSVersionInfo(
       StringTable(
         '040904B0',
         [
-          StringStruct('CompanyName', 'TidalFast'),
-          StringStruct('FileDescription', 'TidalFast AI DJ'),
+          StringStruct('CompanyName', '{COMPANY_NAME}'),
+          StringStruct('FileDescription', '{FILE_DESCRIPTION}'),
           StringStruct('FileVersion', '{ver_str}'),
           StringStruct('InternalName', 'TidalFastDJ'),
+          StringStruct('LegalCopyright', '{COPYRIGHT_TEXT}'),
           StringStruct('OriginalFilename', 'TidalFastDJ.exe'),
-          StringStruct('ProductName', 'TidalFast AI DJ'),
-          StringStruct('ProductVersion', '{APP_VERSION}'),
+          StringStruct('ProductName', '{PRODUCT_NAME}'),
+          StringStruct('ProductVersion', '{ver_str}'),
         ]
       )
     ]),
@@ -98,7 +136,7 @@ def _stop_running_local_instances() -> None:
 
 
 def _snapshot_existing_user_data() -> Path:
-    """Respalda memoria y cachés existentes antes de que PyInstaller limpie `dist/TidalFastDJ`."""
+    """Respalda memoria y cachés existentes antes de limpiar `dist/TidalFastDJ` o `TidalFastDJ_Portable`."""
     import tempfile
 
     staging = Path(tempfile.mkdtemp(prefix="tidalfast_preserve_"))
@@ -136,9 +174,166 @@ def get_portable_doc_files() -> tuple[str, ...]:
     return ("README.md", "LICENSE", "THIRD_PARTY_LICENSES.txt")
 
 
+def build_nuitka_command(
+    ico_path: Path,
+    output_dir: Optional[Path] = None,
+    version: str = APP_VERSION,
+) -> list[str]:
+    """Construye la línea de comandos de Nuitka (`--standalone`, sin `--onefile`)."""
+    ver_str = get_windows_version_str(version)
+    out_dir = output_dir if output_dir is not None else NUITKA_BUILD_DIR
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "nuitka",
+        "--standalone",
+        "--assume-yes-for-downloads",
+        "--windows-console-mode=disable",
+        f"--windows-icon-from-ico={ico_path}",
+        "--output-filename=TidalFastDJ.exe",
+        f"--output-dir={out_dir}",
+        "--enable-plugin=pyside6",
+        f"--company-name={COMPANY_NAME}",
+        f"--product-name={PRODUCT_NAME}",
+        f"--file-version={ver_str}",
+        f"--product-version={ver_str}",
+        f"--file-description={FILE_DESCRIPTION}",
+        f"--copyright={COPYRIGHT_TEXT}",
+    ]
+
+    for mod in NUITKA_INCLUDE_MODULES:
+        cmd.append(f"--include-module={mod}")
+
+    for mod in NUITKA_BYTECODE_MODULES:
+        cmd.append(f"--noinclude-custom-mode={mod}:bytecode")
+
+    for mod in NUITKA_NOFOLLOW_IMPORTS:
+        cmd.append(f"--nofollow-import-to={mod}")
+
+    cmd.append(str(BASE_DIR / "main_qt.py"))
+    return cmd
+
+
+def build_pyinstaller_command(ico_path: Path, version_file: Path) -> list[str]:
+    """Construye la línea de comandos de respaldo de PyInstaller (`--onedir --windowed --noupx`)."""
+    return [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onedir",
+        "--windowed",
+        "--noupx",
+        "--specpath",
+        str(BASE_DIR / "build" / "pyinstaller"),
+        "--name",
+        "TidalFastDJ",
+        "--icon",
+        str(ico_path),
+        "--version-file",
+        str(version_file),
+        "--collect-data",
+        "certifi",
+        "--hidden-import",
+        "google.genai",
+        "--hidden-import",
+        "google.genai.types",
+        "--hidden-import",
+        "requests",
+        "--hidden-import",
+        "edge_tts",
+        "--hidden-import",
+        "tidalapi",
+        "--hidden-import",
+        "mpv",
+        "--hidden-import",
+        "ui.callbacks",
+        "--hidden-import",
+        "ui_qt.main_window",
+        "--hidden-import",
+        "ui_qt.models",
+        "--hidden-import",
+        "ui_qt.widgets_qt",
+        "--hidden-import",
+        "ui_qt.dj_console_qt",
+        "--hidden-import",
+        "ui_qt.settings_view_qt",
+        "--hidden-import",
+        "cache_manager",
+        "--hidden-import",
+        "ui_qt.theme_qss",
+        "--hidden-import",
+        "ui_qt.cover_cache_qt",
+        # Excluir módulos pesados/dev/legacy no utilizados para mantener liviano el paquete
+        *[
+            arg
+            for mod in (
+                "hypothesis",
+                "pytest",
+                "mypy",
+                "unittest",
+                "pydoc",
+                "doctest",
+                "tkinter",
+                "_tkinter",
+                "PIL.ImageTk",
+                "matplotlib",
+                "numpy",
+                "scipy",
+                "pandas",
+                "PySide6.QtWebEngineCore",
+                "PySide6.QtWebEngineWidgets",
+                "PySide6.QtWebEngineQuick",
+                "PySide6.Qt3DCore",
+                "PySide6.Qt3DRender",
+                "PySide6.Qt3DInput",
+                "PySide6.Qt3DLogic",
+                "PySide6.Qt3DExtras",
+                "PySide6.QtQml",
+                "PySide6.QtQuick",
+                "PySide6.QtQuickWidgets",
+                "PySide6.QtQuick3D",
+                "PySide6.QtMultimedia",
+                "PySide6.QtMultimediaWidgets",
+                "PySide6.QtPdf",
+                "PySide6.QtPdfWidgets",
+                "PySide6.QtCharts",
+                "PySide6.QtDataVisualization",
+                "PySide6.QtBluetooth",
+                "PySide6.QtNfc",
+                "PySide6.QtPositioning",
+                "PySide6.QtSensors",
+                "PySide6.QtSerialPort",
+                "PySide6.QtSql",
+                "PySide6.QtTest",
+                "PySide6.QtXml",
+                "PySide6.QtDesigner",
+                "PySide6.QtHelp",
+                "PySide6.QtOpenGL",
+                "PySide6.QtOpenGLWidgets",
+                "PySide6.QtPrintSupport",
+                "PySide6.QtSvg",
+                "PySide6.QtSvgWidgets",
+                "PySide6.QtWebChannel",
+                "PySide6.QtWebSockets",
+            )
+            for arg in ("--exclude-module", mod)
+        ],
+        str(BASE_DIR / "main_qt.py"),
+    ]
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Empaqueta TidalFast DJ en un directorio con PyInstaller (--onedir --windowed)."
+        description="Empaqueta TidalFast DJ en un directorio portable (Nuitka por defecto o PyInstaller)."
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("nuitka", "pyinstaller"),
+        default="nuitka",
+        help="Compilador a utilizar: 'nuitka' (por defecto, nativo C) o 'pyinstaller' (respaldo).",
     )
     parser.add_argument(
         "--include-secrets",
@@ -149,168 +344,91 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _copy_runtime_resources(
+    target_dir: Path,
+    ico_path: Path,
+    preserved_dir: Optional[Path],
+) -> None:
+    """Copia skins, icono, libmpv-2.dll y archivos de configuración/usuario al directorio destino."""
+    skins_dst = target_dir / "skins"
+    if skins_dst.exists():
+        shutil.rmtree(skins_dst)
+    shutil.copytree(BASE_DIR / "skins", skins_dst)
+
+    assets_dst = target_dir / "assets"
+    assets_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ico_path, assets_dst / "tidalfast.ico")
+
+    libs_dst = target_dir / "libs"
+    libs_dst.mkdir(parents=True, exist_ok=True)
+    libmpv_src = BASE_DIR / "libs" / "libmpv-2.dll"
+    if not libmpv_src.is_file():
+        libmpv_src = BASE_DIR / "libmpv-2.dll"
+    if libmpv_src.is_file():
+        shutil.copy2(libmpv_src, libs_dst / "libmpv-2.dll")
+        print(f"Incluida: {libs_dst / 'libmpv-2.dll'}")
+    else:
+        print(f"AVISO: No se encontró libmpv-2.dll; colócala manualmente en {libs_dst}/")
+
+    if preserved_dir is not None:
+        env_example_src = BASE_DIR / ".env.example"
+        if env_example_src.is_file():
+            shutil.copy2(env_example_src, target_dir / ".env.example")
+        for data_file in (".env", "session.json", "dj_memory.json", "track_cache.json", "user_prefs.json"):
+            src_file = preserved_dir / data_file
+            if src_file.is_file():
+                shutil.copy2(src_file, target_dir / data_file)
+        for cache_dir_name in ("cover_cache", "voice_cache"):
+            src_dir = preserved_dir / cache_dir_name
+            dst_dir = target_dir / cache_dir_name
+            if src_dir.is_dir():
+                shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+    else:
+        for filename in get_extra_root_files(False):
+            src = BASE_DIR / filename
+            if src.is_file():
+                shutil.copy2(src, target_dir / filename)
+        print(
+            "Build limpio: .env, session.json, memoria y cachés personales excluidos "
+            "(usa --include-secrets para copia personal autocontenida)."
+        )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
+    backend = str(args.backend)
     include_secrets = bool(args.include_secrets)
     _stop_running_local_instances()
     ico_path = generate_ico_file(BASE_DIR / "assets" / "tidalfast.ico")
-    version_file = _write_windows_version_file(BASE_DIR / "build")
     preserved_dir = _snapshot_existing_user_data() if include_secrets else None
 
     try:
-        cmd = [
-            sys.executable,
-            "-m",
-            "PyInstaller",
-            "--noconfirm",
-            "--clean",
-            "--onedir",
-            "--windowed",
-            "--name",
-            "TidalFastDJ",
-            "--icon",
-            str(ico_path),
-            "--version-file",
-            str(version_file),
-            "--collect-data",
-            "certifi",
-            "--hidden-import",
-            "google.genai",
-            "--hidden-import",
-            "google.genai.types",
-            "--hidden-import",
-            "requests",
-            "--hidden-import",
-            "edge_tts",
-            "--hidden-import",
-            "tidalapi",
-            "--hidden-import",
-            "mpv",
-            "--hidden-import",
-            "ui.callbacks",
-            "--hidden-import",
-            "ui_qt.main_window",
-            "--hidden-import",
-            "ui_qt.models",
-            "--hidden-import",
-            "ui_qt.widgets_qt",
-            "--hidden-import",
-            "ui_qt.dj_console_qt",
-            "--hidden-import",
-            "ui_qt.settings_view_qt",
-            "--hidden-import",
-            "cache_manager",
-            "--hidden-import",
-            "ui_qt.theme_qss",
-            "--hidden-import",
-            "ui_qt.cover_cache_qt",
-            # Excluir módulos pesados/dev/legacy no utilizados para mantener liviano el paquete
-            *[
-                arg
-                for mod in (
-                    "hypothesis",
-                    "pytest",
-                    "mypy",
-                    "unittest",
-                    "pydoc",
-                    "doctest",
-                    "tkinter",
-                    "_tkinter",
-                    "PIL.ImageTk",
-                    "matplotlib",
-                    "numpy",
-                    "scipy",
-                    "pandas",
-                    "PySide6.QtWebEngineCore",
-                    "PySide6.QtWebEngineWidgets",
-                    "PySide6.QtWebEngineQuick",
-                    "PySide6.Qt3DCore",
-                    "PySide6.Qt3DRender",
-                    "PySide6.Qt3DInput",
-                    "PySide6.Qt3DLogic",
-                    "PySide6.Qt3DExtras",
-                    "PySide6.QtQml",
-                    "PySide6.QtQuick",
-                    "PySide6.QtQuickWidgets",
-                    "PySide6.QtQuick3D",
-                    "PySide6.QtMultimedia",
-                    "PySide6.QtMultimediaWidgets",
-                    "PySide6.QtPdf",
-                    "PySide6.QtPdfWidgets",
-                    "PySide6.QtCharts",
-                    "PySide6.QtDataVisualization",
-                    "PySide6.QtBluetooth",
-                    "PySide6.QtNfc",
-                    "PySide6.QtPositioning",
-                    "PySide6.QtSensors",
-                    "PySide6.QtSerialPort",
-                    "PySide6.QtSql",
-                    "PySide6.QtTest",
-                    "PySide6.QtXml",
-                    "PySide6.QtDesigner",
-                    "PySide6.QtHelp",
-                    "PySide6.QtOpenGL",
-                    "PySide6.QtOpenGLWidgets",
-                    "PySide6.QtPrintSupport",
-                    "PySide6.QtSvg",
-                    "PySide6.QtSvgWidgets",
-                    "PySide6.QtWebChannel",
-                    "PySide6.QtWebSockets",
-                )
-                for arg in ("--exclude-module", mod)
-            ],
-            str(BASE_DIR / "main_qt.py"),
-        ]
+        if backend == "nuitka":
+            NUITKA_BUILD_DIR.mkdir(parents=True, exist_ok=True)
+            cmd = build_nuitka_command(ico_path, output_dir=NUITKA_BUILD_DIR)
+            print("Ejecutando Nuitka (--standalone)...")
+            result = subprocess.run(cmd, cwd=BASE_DIR)
+            if result.returncode != 0:
+                return result.returncode
 
-        print("Ejecutando PyInstaller (--onedir --windowed)...")
-        result = subprocess.run(cmd, cwd=BASE_DIR)
-        if result.returncode != 0:
-            return result.returncode
+            nuitka_dist_dir = NUITKA_BUILD_DIR / "main_qt.dist"
+            if not nuitka_dist_dir.is_dir():
+                print(f"ERROR: No se encontró la salida de Nuitka en {nuitka_dist_dir}")
+                return 1
 
-        # Copiar recursos externos editables junto a TidalFastDJ.exe
-        skins_dst = DIST_APP_DIR / "skins"
-        if skins_dst.exists():
-            shutil.rmtree(skins_dst)
-        shutil.copytree(BASE_DIR / "skins", skins_dst)
-
-        assets_dst = DIST_APP_DIR / "assets"
-        assets_dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ico_path, assets_dst / "tidalfast.ico")
-
-        libs_dst = DIST_APP_DIR / "libs"
-        libs_dst.mkdir(parents=True, exist_ok=True)
-        libmpv_src = BASE_DIR / "libs" / "libmpv-2.dll"
-        if not libmpv_src.is_file():
-            libmpv_src = BASE_DIR / "libmpv-2.dll"
-        if libmpv_src.is_file():
-            shutil.copy2(libmpv_src, libs_dst / "libmpv-2.dll")
-            print(f"Incluida: {libs_dst / 'libmpv-2.dll'}")
+            if DIST_APP_DIR.exists():
+                shutil.rmtree(DIST_APP_DIR)
+            DIST_APP_DIR.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(nuitka_dist_dir, DIST_APP_DIR)
         else:
-            print("AVISO: No se encontró libmpv-2.dll; colócala manualmente en dist/TidalFastDJ/libs/")
+            version_file = _write_windows_version_file(BASE_DIR / "build")
+            cmd = build_pyinstaller_command(ico_path, version_file)
+            print("Ejecutando PyInstaller (--onedir --windowed --noupx)...")
+            result = subprocess.run(cmd, cwd=BASE_DIR)
+            if result.returncode != 0:
+                return result.returncode
 
-        if preserved_dir is not None:
-            env_example_src = BASE_DIR / ".env.example"
-            if env_example_src.is_file():
-                shutil.copy2(env_example_src, DIST_APP_DIR / ".env.example")
-            # Restaurar credenciales, memoria y cachés preservadas (siempre la versión más reciente)
-            for data_file in (".env", "session.json", "dj_memory.json", "track_cache.json", "user_prefs.json"):
-                src_file = preserved_dir / data_file
-                if src_file.is_file():
-                    shutil.copy2(src_file, DIST_APP_DIR / data_file)
-            for cache_dir_name in ("cover_cache", "voice_cache"):
-                src_dir = preserved_dir / cache_dir_name
-                dst_dir = DIST_APP_DIR / cache_dir_name
-                if src_dir.is_dir():
-                    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
-        else:
-            for filename in get_extra_root_files(False):
-                src = BASE_DIR / filename
-                if src.is_file():
-                    shutil.copy2(src, DIST_APP_DIR / filename)
-            print(
-                "Build limpio: .env, session.json, memoria y cachés personales excluidos "
-                "(usa --include-secrets para copia personal autocontenida)."
-            )
+        _copy_runtime_resources(DIST_APP_DIR, ico_path, preserved_dir)
 
         # Crear carpeta portable completa lista para llevar
         portable_dir = BASE_DIR / "TidalFastDJ_Portable"
@@ -346,6 +464,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             "    la sesión de TIDAL se crea al iniciar por primera vez en session.json)\n"
         )
 
+    runtime_line = (
+        "  - TidalFastDJ.exe + librerías nativas compiladas con Nuitka\n"
+        if backend == "nuitka"
+        else "  - TidalFastDJ.exe + _internal/ (todas las librerías Python compiladas)\n"
+    )
+
     readme_portable = portable_dir / "LEEME_PORTABLE.txt"
     readme_portable.write_text(
         "TidalFast AI DJ — Edición Portable\n"
@@ -355,7 +479,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "Cómo iniciar:\n"
         "  - Haz doble clic en TidalFastDJ.exe\n\n"
         "Contenido incluido:\n"
-        "  - TidalFastDJ.exe + _internal/ (todas las librerías Python compiladas)\n"
+        f"{runtime_line}"
         "  - libs/libmpv-2.dll (motor de audio Hi-Res FLAC + EQ)\n"
         "  - skins/ (temas editables JSON)\n"
         "  - assets/tidalfast.ico\n"
@@ -364,7 +488,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         encoding="utf-8",
     )
 
-    print("\nEmpaquetado completado con éxito:")
+    print(f"\nEmpaquetado completado con éxito ({backend}):")
     print(f"  Ejecutable dist:     {DIST_APP_DIR / 'TidalFastDJ.exe'}")
     print(f"  Carpeta portable:    {portable_dir}")
     return 0

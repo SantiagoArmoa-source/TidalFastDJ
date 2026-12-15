@@ -29,7 +29,7 @@ def compute_centered_bg_rect(content_rect: QRect, pix_size: QSize) -> QRect:
 
 
 class QtBackgroundRenderer:
-    """Renderiza y cachea la imagen de fondo del skin usando Pillow + QPixmap (sin ImageTk)."""
+    """Renderiza y cachea la imagen de fondo del skin usando Pillow + QPixmap."""
 
     _MAX_SOURCE_DIM: int = 1920
 

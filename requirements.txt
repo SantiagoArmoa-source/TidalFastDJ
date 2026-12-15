@@ -1,14 +1,14 @@
 # Núcleo TIDAL y Audio de Alta Fidelidad
-tidalapi>=0.8.0
-python-mpv>=1.0.7
+tidalapi>=0.9.0
+python-mpv>=1.0.8
 
 # IA y Síntesis de Voz (Edge TTS sin API key)
-google-genai>=1.0.0
-pydantic>=2.7.0
-edge-tts>=7.0.0
+google-genai>=3.7.0
+pydantic>=2.14.4
+edge-tts>=7.4.2
 
-# Configuración y Utilidades Gráficas / PySide6
-PySide6>=6.7.0
-python-dotenv>=1.0.1
-pillow>=10.3.0
-requests>=2.31.0
+# Interfaz PySide6, Configuración y Utilidades
+PySide6>=6.12.1
+python-dotenv>=1.2.4
+Pillow>=13.0.0
+requests>=2.34.2

@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# Herramientas de desarrollo, testing y compilacion
+nuitka>=4.4.3
+ordered-set>=4.1.0
+zstandard>=0.26.0
+hypothesis>=6.173.2
+pyinstaller>=6.22.3

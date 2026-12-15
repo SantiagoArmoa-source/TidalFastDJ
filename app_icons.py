@@ -17,7 +17,7 @@ from typing import Optional
 
 from PIL import Image, ImageDraw
 
-from config import BASE_DIR, BUNDLE_DIR
+from config import BASE_DIR
 
 ICON_SIZES: tuple[tuple[int, int], ...] = (
     (16, 16),
@@ -131,19 +131,8 @@ def render_retro_tidal_icon(
     return img
 
 
-def get_ico_path() -> Path:
-    """Devuelve la ruta de `assets/tidalfast.ico`, generándola si aún no existe."""
-    for root_dir in (BASE_DIR, BUNDLE_DIR):
-        candidate = root_dir / "assets" / "tidalfast.ico"
-        if candidate.is_file():
-            return candidate
-
-    target = BASE_DIR / "assets" / "tidalfast.ico"
-    return generate_ico_file(target)
-
-
 def generate_ico_file(output_path: Optional[Path] = None) -> Path:
-    """Genera un archivo `.ico` multi-resolución (16px..256px) listo para Windows y PyInstaller."""
+    """Genera un archivo `.ico` multi-resolución (16px..256px) listo para Windows, Nuitka y PyInstaller."""
     target = Path(output_path) if output_path else (BASE_DIR / "assets" / "tidalfast.ico")
     target.parent.mkdir(parents=True, exist_ok=True)
     # Renderizamos el maestro en 256x256 y guardamos todas las resoluciones estándar

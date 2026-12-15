@@ -1,4 +1,4 @@
-"""Callbacks, presets de EQ y utilidades de formato compartidas (sin dependencia de Tkinter)."""
+"""Callbacks, presets de EQ y utilidades de formato compartidas."""
 
 from __future__ import annotations
 

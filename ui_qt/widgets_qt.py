@@ -743,7 +743,6 @@ NAV_PAD_LEFT: int = 12
 NAV_ICON_COL: int = 24
 NAV_ICON_SIZE: int = 18
 NAV_GAP: int = 10
-NAV_ICON_KINDS: tuple[str, ...] = ("home", "search", "dj", "collection", "settings")
 
 
 def draw_nav_icon(p: QPainter, kind: str, x: float, y: float, size: float, color: str) -> None:
@@ -788,11 +787,6 @@ def draw_nav_icon(p: QPainter, kind: str, x: float, y: float, size: float, color
                 p.drawLine(pt(0.5 + 0.28 * c, 0.5 + 0.28 * sn), pt(0.5 + 0.42 * c, 0.5 + 0.42 * sn))
     finally:
         p.restore()
-
-
-def make_nav_icon(kind: str, color: str, size: int = NAV_ICON_SIZE) -> QIcon:
-    """`QIcon` vectorial monocromo del mismo tamaño para cualquier ítem del menú lateral."""
-    return _render_vector_icon(size, lambda p, s: draw_nav_icon(p, kind, 0.0, 0.0, s, color))
 
 
 class NavButton(QPushButton):

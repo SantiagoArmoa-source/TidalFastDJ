@@ -29,7 +29,6 @@ EQ_FREQUENCIES: tuple[int, ...] = (60, 170, 310, 600, 1000, 3000, 6000, 12000, 1
 EQ_MIN_DB: float = -12.0
 EQ_MAX_DB: float = 12.0
 
-_DLL_SEARCH_DIRS: tuple[Path, ...] = (BASE_DIR, LIBS_DIR)
 _DLL_HANDLES: list[Any] = []
 
 

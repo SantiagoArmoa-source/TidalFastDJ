@@ -1,4 +1,4 @@
-# TidalFast DJ v1.0.1
+# TidalFast DJ v1.0.2
 
 Reproductor de escritorio ultraligero (**PySide6 / Qt 6**, sin Electron ni Chromium) para **TIDAL** en alta fidelidad (**Hi-Res FLAC hasta 24-bit/192 kHz** con fallback automático a Lossless), con interfaz completa estilo **TIDAL Desktop**, consola retro **3-Deck AI DJ** estilo Winamp/SpotiFast, modo **Mini flotante (`1x/2x/4x` + Windowshade)**, skins intercambiables en vivo y **locutora DJ AI** con memoria a largo plazo (**Google Gemini** + **Microsoft Edge Neural TTS**).
 
@@ -29,7 +29,7 @@ Reproductor de escritorio ultraligero (**PySide6 / Qt 6**, sin Electron ni Chrom
 
 Si solo quieres usar la aplicación sin instalar Python ni dependencias, descarga el paquete portable desde **[GitHub Releases](https://github.com/SantiagoArmoa-source/TidalFastDJ/releases)**:
 
-1. Descarga **`TidalFastDJ_v1.0.1_Portable.zip`** y descomprime **todo** el contenido en una carpeta (no muevas `TidalFastDJ.exe` suelto fuera de su directorio, ya que necesita `_internal/`, `libs/`, `skins/` y `assets/`).
+1. Descarga **`TidalFastDJ_v1.0.2_Portable.zip`** y descomprime **todo** el contenido en una carpeta (no muevas `TidalFastDJ.exe` suelto fuera de su directorio, ya que necesita las librerías nativas compiladas, `libs/`, `skins/` y `assets/`).
 2. Ejecuta **`TidalFastDJ.exe`** (no requiere instalar Python ni `libmpv` por separado).
 3. En el primer arranque, vincula tu cuenta de **TIDAL** mediante el enlace **OAuth** que se abrirá en tu navegador.
 4. **Opcional (para activar el DJ AI):** obtén una API key gratuita en **[Google AI Studio](https://aistudio.google.com/apikey)** (sin tarjeta ni plan pago; el modo `Auto` rota entre modelos gratuitos de Gemini/Gemma) y cárgala desde **Configuración → Cuenta y credenciales**.
@@ -44,8 +44,6 @@ Si solo quieres usar la aplicación sin instalar Python ni dependencias, descarg
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-# Para la interfaz PySide6 / Qt 6 (recomendada):
-pip install -r requirements-qt.txt
 ```
 
 *(Si usas el runtime portable incluido en la raíz del proyecto, puedes ejecutar directamente `.\python.cmd main_qt.py` o `.\run_app_qt.cmd`.)*
@@ -146,14 +144,17 @@ TidalFast DJ carga automáticamente todos los archivos `.json` ubicados en la ca
 
 ## Empaquetado en ejecutable (un solo directorio)
 
-El proyecto incluye el script de compilación `build_exe.py` basado en **PyInstaller (`--onedir --windowed`)** para generar `dist/TidalFastDJ/TidalFastDJ.exe` listo para usar sin terminal:
+El proyecto incluye el script de compilación `build_exe.py` basado en **Nuitka (`--standalone`)** por defecto (compilación nativa a C, con respaldo opcional de **PyInstaller** vía `--backend pyinstaller`) para generar `TidalFastDJ_Portable/TidalFastDJ.exe` listo para usar sin terminal:
 
 ```powershell
-# Build limpio redistribuible (solo .env.example, sin secretos ni cachés personales)
+# Build limpio redistribuible con Nuitka (solo .env.example, sin secretos ni cachés personales)
 .\python.cmd build_exe.py
 
 # Copia personal autocontenida (incluye .env, session.json, memoria y cachés locales)
 .\python.cmd build_exe.py --include-secrets
+
+# Respaldo opcional con PyInstaller (--onedir --windowed --noupx)
+.\python.cmd build_exe.py --backend pyinstaller
 ```
 
 El directorio resultante `dist/TidalFastDJ/` (y `TidalFastDJ_Portable/`) contiene:

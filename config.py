@@ -50,9 +50,9 @@ class LazyModule:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self._load()(*args, **kwargs)
 
-if getattr(sys, "frozen", False):
-    # En ejecutable compilado (PyInstaller --onedir), los archivos de usuario (.env,
-    # session.json, skins/, libs/) viven junto a TidalFastDJ.exe.
+if getattr(sys, "frozen", False) or "__compiled__" in globals():
+    # En ejecutable compilado (Nuitka --standalone o PyInstaller --onedir), los archivos
+    # de usuario (.env, session.json, skins/, libs/) viven junto a TidalFastDJ.exe.
     BASE_DIR: Path = Path(sys.executable).resolve().parent
     BUNDLE_DIR: Path = Path(getattr(sys, "_MEIPASS", BASE_DIR)).resolve()
 else:
@@ -61,7 +61,7 @@ else:
 
 LIBS_DIR: Path = BASE_DIR / "libs"
 ENV_FILE: Path = BASE_DIR / ".env"
-APP_VERSION: str = "1.0.1"
+APP_VERSION: str = "1.0.2"
 logger = logging.getLogger(__name__)
 _ENV_LOCK = threading.Lock()
 _WRITE_LOCK_STRIPES: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))

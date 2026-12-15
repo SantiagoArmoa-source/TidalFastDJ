@@ -1,5 +1,13 @@
 # Changelog
 
+## [v1.0.2] - 2026-12-15
+
+### Novedades y Mejoras
+- **Compilación nativa con Nuitka (`--standalone`):** `build_exe.py` usa ahora **Nuitka** como compilador principal (compilación a C nativo con `google.genai.types` en modo bytecode y metadatos PE nativos de Windows generados desde `APP_VERSION`), manteniendo `--backend pyinstaller` (`--noupx`, `--specpath build/pyinstaller`) como respaldo.
+- **Traducción en vivo de skins integrados (ES/EN):** las descripciones de los 4 skins integrados (`Winamp Classic`, `SpotiFast Dark`, `Cyber Amber`, `Black Magenta`) en **Configuración → Apariencia** se retraducen dinámicamente con `i18n.py`, preservando el campo `"description"` del `.json` para skins externos personalizados.
+- **Versión dinámica en la bandeja del sistema:** los tooltips de `QSystemTrayIcon` ahora toman `APP_VERSION` dinámicamente desde `config.py`.
+- **Limpieza de código y dependencias:** eliminados símbolos/imports muertos y residuos legacy de Tkinter, depurado `requirements.txt` (solo dependencias directas de ejecución) y separado el entorno de compilación/testing en `requirements-dev.txt`.
+
 ## [1.0.1] - 2026-12-14
 
 ### Novedades y Mejoras
