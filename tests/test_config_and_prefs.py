@@ -154,6 +154,51 @@ class ConfigAndPrefsTests(unittest.TestCase):
             else:
                 os.environ["GEMINI_MODEL"] = old_val
 
+    def test_user_prefs_update_whitelist_and_type_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "prefs.json"
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                orig_lock = prefs._lock
+                orig_closed = prefs._closed
+                orig_file_path = prefs.file_path
+                orig_skin_id = prefs.skin_id
+                orig_voice_name = prefs.voice_name
+                orig_audio_device = prefs.audio_device
+
+                prefs.update(
+                    immediate=True,
+                    _lock="hack",
+                    _closed=True,
+                    file_path=Path(tmp) / "other.json",
+                    _secret=123,
+                    unknown_key="x",
+                    skin_id=123,
+                    voice_name="",
+                    audio_device=False,
+                )
+
+                self.assertIs(prefs._lock, orig_lock)
+                self.assertEqual(prefs._closed, orig_closed)
+                self.assertEqual(prefs.file_path, orig_file_path)
+                self.assertFalse(hasattr(prefs, "_secret"))
+                self.assertFalse(hasattr(prefs, "unknown_key"))
+                self.assertEqual(prefs.skin_id, orig_skin_id)
+                self.assertEqual(prefs.voice_name, orig_voice_name)
+                self.assertEqual(prefs.audio_device, orig_audio_device)
+
+                prefs.update(
+                    immediate=True,
+                    skin_id=" cyber_amber ",
+                    voice_name=" es-AR-ElenaNeural ",
+                    audio_device=" wasapi/out ",
+                )
+                self.assertEqual(prefs.skin_id, "cyber_amber")
+                self.assertEqual(prefs.voice_name, "es-AR-ElenaNeural")
+                self.assertEqual(prefs.audio_device, "wasapi/out")
+            finally:
+                prefs.close()
+
 
 if __name__ == "__main__":
     unittest.main()

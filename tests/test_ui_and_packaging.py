@@ -18,6 +18,54 @@ class UIAndPackagingTests(unittest.TestCase):
         sm = SkinManager()
         self.assertEqual(sm.custom_bg_image, "")
 
+    def test_skin_manager_set_custom_bg_rejects_disallowed_extensions_and_thread_safe(self) -> None:
+        import tempfile
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="tf_skin_ext_") as tmp:
+            tmp_dir = Path(tmp)
+            valid_png = tmp_dir / "background.png"
+            valid_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+            bad_txt = tmp_dir / "notes.txt"
+            bad_txt.write_text("not an image", encoding="utf-8")
+            bad_exe = tmp_dir / "payload.exe"
+            bad_exe.write_bytes(b"MZ\x90\x00")
+            no_ext = tmp_dir / "plainfile"
+            no_ext.write_bytes(b"\x00" * 16)
+
+            sm = SkinManager(skins_dir=tmp_dir / "skins")
+            sm.set_custom_bg_image(valid_png)
+            valid_override = sm.custom_bg_image
+            self.assertEqual(Path(valid_override).resolve(), valid_png.resolve())
+
+            for bad_path in (bad_txt, bad_exe, no_ext):
+                with self.assertRaises(ValueError):
+                    sm.set_custom_bg_image(bad_path)
+            self.assertEqual(sm.custom_bg_image, valid_override)
+
+            errors: list[Exception] = []
+            barrier = threading.Barrier(4)
+            available_ids = [s.skin_id for s in sm.list_skins()]
+
+            def worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    for step in range(25):
+                        sm.select_skin(available_ids[(idx + step) % len(available_ids)])
+                        sm.list_skins()
+                        _ = sm.active_skin
+                        sm.set_custom_bg_image(valid_png if step % 2 == 0 else None)
+                        sm.cycle_skin()
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+            self.assertEqual(errors, [])
+
     def test_build_exe_defaults_to_nuitka_and_excludes_secrets(self) -> None:
         default_args = build_exe.parse_args([])
         self.assertEqual(default_args.backend, "nuitka")

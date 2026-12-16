@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 from pathlib import Path
@@ -32,9 +33,39 @@ MIN_VOICE_RATE: int = -20
 MAX_VOICE_RATE: int = 30
 _VOICE_RATE_RE = re.compile(r"^([+-]\d+)%$")
 
+PUBLIC_PREF_KEYS: frozenset[str] = frozenset(
+    {
+        "skin_id",
+        "custom_bg_image",
+        "music_volume",
+        "dj_volume",
+        "auto_dj",
+        "dj_muted",
+        "voice_name",
+        "voice_rate",
+        "duck_volume",
+        "tracks_per_block",
+        "audio_quality",
+        "reload_on_quality_change",
+        "eq_enabled",
+        "eq_gains",
+        "window_mode",
+        "audio_device",
+        "wasapi_exclusive",
+        "bg_image_opacity",
+        "custom_voices",
+        "language",
+        "close_to_tray",
+        "gemini_auto_fallback",
+    }
+)
+
 
 def _clamp(val: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, float(val)))
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite value: {val!r}")
+    return max(lo, min(hi, num))
 
 
 def _validate_audio_quality(raw: Any) -> Optional[str]:
@@ -119,10 +150,16 @@ class UserPreferences:
                 self.skin_id = raw["skin_id"].strip()
             if isinstance(raw.get("custom_bg_image"), str):
                 self.custom_bg_image = raw["custom_bg_image"].strip()
-            if isinstance(raw.get("music_volume"), (int, float)):
-                self.music_volume = round(_clamp(raw["music_volume"], 0.0, 100.0), 1)
-            if isinstance(raw.get("dj_volume"), (int, float)):
-                self.dj_volume = round(_clamp(raw["dj_volume"], 0.0, 100.0), 1)
+            if isinstance(raw.get("music_volume"), (int, float)) and not isinstance(raw.get("music_volume"), bool):
+                try:
+                    self.music_volume = round(_clamp(raw["music_volume"], 0.0, 100.0), 1)
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(raw.get("dj_volume"), (int, float)) and not isinstance(raw.get("dj_volume"), bool):
+                try:
+                    self.dj_volume = round(_clamp(raw["dj_volume"], 0.0, 100.0), 1)
+                except (TypeError, ValueError):
+                    pass
             if isinstance(raw.get("auto_dj"), bool):
                 self.auto_dj = raw["auto_dj"]
             if isinstance(raw.get("dj_muted"), bool):
@@ -134,10 +171,18 @@ class UserPreferences:
                 self.voice_rate = valid_rate
             elif "voice_rate" in raw:
                 self.voice_rate = "+4%"
-            if isinstance(raw.get("duck_volume"), (int, float)):
-                self.duck_volume = round(_clamp(raw["duck_volume"], DUCK_VOLUME_MIN, DUCK_VOLUME_MAX), 1)
-            if isinstance(raw.get("tracks_per_block"), (int, float)):
-                self.tracks_per_block = max(3, min(8, int(raw["tracks_per_block"])))
+            if isinstance(raw.get("duck_volume"), (int, float)) and not isinstance(raw.get("duck_volume"), bool):
+                try:
+                    self.duck_volume = round(_clamp(raw["duck_volume"], DUCK_VOLUME_MIN, DUCK_VOLUME_MAX), 1)
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(raw.get("tracks_per_block"), (int, float)) and not isinstance(raw.get("tracks_per_block"), bool):
+                try:
+                    tval = float(raw["tracks_per_block"])
+                    if math.isfinite(tval):
+                        self.tracks_per_block = max(3, min(8, int(tval)))
+                except (TypeError, ValueError):
+                    pass
             valid_quality = _validate_audio_quality(raw.get("audio_quality"))
             if valid_quality is not None:
                 self.audio_quality = valid_quality
@@ -149,10 +194,11 @@ class UserPreferences:
                 self.eq_enabled = raw["eq_enabled"]
             gains = raw.get("eq_gains")
             if isinstance(gains, list) and len(gains) == EQ_BAND_COUNT:
-                try:
-                    self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in gains]
-                except (TypeError, ValueError):
-                    pass
+                if not any(isinstance(g, bool) for g in gains):
+                    try:
+                        self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in gains]
+                    except (TypeError, ValueError):
+                        pass
             mode = raw.get("window_mode")
             if mode in ("full", "mini"):
                 self.window_mode = mode
@@ -162,7 +208,10 @@ class UserPreferences:
                 self.wasapi_exclusive = raw["wasapi_exclusive"]
             op = raw.get("bg_image_opacity")
             if isinstance(op, (int, float)) and not isinstance(op, bool):
-                self.bg_image_opacity = round(_clamp(op, 0.0, 1.0), 2)
+                try:
+                    self.bg_image_opacity = round(_clamp(op, 0.0, 1.0), 2)
+                except (TypeError, ValueError):
+                    pass
             if "custom_voices" in raw:
                 self.custom_voices = sanitize_custom_voices(raw.get("custom_voices"))
             valid_lang = _validate_language(raw.get("language"))
@@ -206,12 +255,23 @@ class UserPreferences:
             return self._snapshot_unlocked()
 
     def update(self, *, immediate: bool = True, **changes: Any) -> None:
-        """Actualiza uno o más campos y persiste a disco (inmediato o con debounce)."""
+        """Actualiza uno o más campos públicos permitidos y persiste a disco."""
         with self._lock:
             for key, val in changes.items():
-                if not hasattr(self, key):
+                if not isinstance(key, str) or key.startswith("_") or key not in PUBLIC_PREF_KEYS:
+                    logger.debug("Clave de preferencia ignorada: %r", key)
                     continue
-                if key in ("music_volume", "dj_volume"):
+                if key in ("skin_id", "voice_name", "audio_device"):
+                    if isinstance(val, str) and val.strip():
+                        setattr(self, key, val.strip())
+                    else:
+                        logger.warning("Valor inválido para %s: %r", key, val)
+                elif key == "custom_bg_image":
+                    if isinstance(val, str):
+                        self.custom_bg_image = val.strip()
+                    else:
+                        logger.warning("Valor inválido para custom_bg_image: %r", val)
+                elif key in ("music_volume", "dj_volume"):
                     if not isinstance(val, bool):
                         try:
                             setattr(self, key, round(_clamp(float(val), 0.0, 100.0), 1))
@@ -226,13 +286,23 @@ class UserPreferences:
                 elif key == "tracks_per_block":
                     if not isinstance(val, bool):
                         try:
-                            setattr(self, key, max(3, min(8, int(val))))
+                            num = float(val)
+                            if not math.isfinite(num):
+                                raise ValueError("non-finite")
+                            setattr(self, key, max(3, min(8, int(num))))
                         except (TypeError, ValueError):
                             logger.warning("Valor inválido para %s: %r", key, val)
-                elif key == "eq_gains" and isinstance(val, (list, tuple)) and len(val) == EQ_BAND_COUNT:
-                    try:
-                        self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in val]
-                    except (TypeError, ValueError):
+                elif key == "eq_gains":
+                    if (
+                        isinstance(val, (list, tuple))
+                        and len(val) == EQ_BAND_COUNT
+                        and not any(isinstance(g, bool) for g in val)
+                    ):
+                        try:
+                            self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in val]
+                        except (TypeError, ValueError):
+                            logger.warning("Valores inválidos para eq_gains: %r", val)
+                    else:
                         logger.warning("Valores inválidos para eq_gains: %r", val)
                 elif key == "audio_quality":
                     valid_q = _validate_audio_quality(val)
@@ -242,8 +312,9 @@ class UserPreferences:
                     valid_r = _validate_voice_rate(val)
                     if valid_r is not None:
                         self.voice_rate = valid_r
-                elif key == "window_mode" and val in ("full", "mini"):
-                    self.window_mode = str(val)
+                elif key == "window_mode":
+                    if val in ("full", "mini"):
+                        self.window_mode = str(val)
                 elif key == "bg_image_opacity":
                     if val is None:
                         self.bg_image_opacity = None
@@ -258,14 +329,19 @@ class UserPreferences:
                     valid_l = _validate_language(val)
                     if valid_l is not None:
                         self.language = valid_l
-                elif key == "close_to_tray":
+                elif key == "auto_dj":
+                    if val is None or isinstance(val, bool):
+                        self.auto_dj = val
+                elif key in (
+                    "dj_muted",
+                    "reload_on_quality_change",
+                    "eq_enabled",
+                    "wasapi_exclusive",
+                    "close_to_tray",
+                    "gemini_auto_fallback",
+                ):
                     if isinstance(val, bool):
-                        self.close_to_tray = val
-                elif key == "gemini_auto_fallback":
-                    if isinstance(val, bool):
-                        self.gemini_auto_fallback = val
-                else:
-                    setattr(self, key, val)
+                        setattr(self, key, val)
 
         if immediate:
             self.save_now()

@@ -228,23 +228,27 @@ class VoiceEngine:
         digest = hashlib.sha256(f"{voice}|{rate}|{text}".encode("utf-8")).hexdigest()[:24]
         return self.cache_dir / f"{digest}.mp3"
 
+    def _prune_cache_unlocked(self) -> None:
+        """Poda interna asumiendo `self._cache_lock` adquirido."""
+        if not self.cache_dir.is_dir():
+            return
+        entries: list[tuple[float, Path]] = []
+        for path in self.cache_dir.glob("*.mp3"):
+            try:
+                entries.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        entries.sort(key=lambda item: item[0], reverse=True)
+        for _, stale in entries[MAX_CACHED_MP3:]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _prune_cache(self) -> None:
         """Conserva únicamente los últimos `MAX_CACHED_MP3` (16) archivos MP3 más recientes."""
         with self._cache_lock:
-            if not self.cache_dir.is_dir():
-                return
-            entries: list[tuple[float, Path]] = []
-            for path in self.cache_dir.glob("*.mp3"):
-                try:
-                    entries.append((path.stat().st_mtime, path))
-                except OSError:
-                    continue
-            entries.sort(key=lambda item: item[0], reverse=True)
-            for _, stale in entries[MAX_CACHED_MP3:]:
-                try:
-                    stale.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self._prune_cache_unlocked()
 
     def synthesize(
         self,
@@ -265,12 +269,16 @@ class VoiceEngine:
         chosen_rate = (rate or current_rate).strip() or "+4%"
         target = self._cache_path_for(chosen_voice, chosen_rate, cleaned)
 
-        if target.is_file() and target.stat().st_size > 256:
+        with self._cache_lock:
             try:
-                os.utime(target, None)  # Marca como usado recientemente (LRU)
-            except OSError:
-                pass
-            return target
+                if target.is_file() and target.stat().st_size > 256:
+                    try:
+                        os.utime(target, None)  # Marca como usado recientemente (LRU)
+                    except OSError as exc:
+                        logger.debug("No se pudo actualizar mtime de caché de voz %s: %s", target.name, exc)
+                    return target
+            except OSError as exc:
+                logger.debug("Error verificando caché de voz %s: %s", target.name, exc)
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -297,15 +305,15 @@ class VoiceEngine:
         if not buf:
             raise VoiceEngineError(f"Edge TTS devolvió audio vacío para {chosen_voice}.")
 
-        try:
-            atomic_write_bytes(target, bytes(buf))
-        except PermissionError:
-            # Si el mismo hash estuviera abierto simultáneamente, devolvemos el archivo existente si es válido
-            if target.is_file() and target.stat().st_size > 256:
-                return target
-            raise
-
-        self._prune_cache()
+        with self._cache_lock:
+            try:
+                atomic_write_bytes(target, bytes(buf))
+            except PermissionError:
+                # Si el mismo hash estuviera abierto simultáneamente, devolvemos el archivo existente si es válido
+                if target.is_file() and target.stat().st_size > 256:
+                    return target
+                raise
+            self._prune_cache_unlocked()
         return target
 
     # ------------------------------------------------------------------

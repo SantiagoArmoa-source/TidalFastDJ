@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional
@@ -136,6 +137,7 @@ class SkinManager:
 
     def __init__(self, skins_dir: Optional[Path] = None) -> None:
         self.skins_dir: Path = Path(skins_dir) if skins_dir else SKINS_DIR
+        self._lock = threading.RLock()
         self._skins: dict[str, Skin] = {}
         self._active_skin_id: str = DEFAULT_SKIN_ID
         self._custom_bg_override: Optional[Path] = None
@@ -168,98 +170,120 @@ class SkinManager:
             fallback = Skin(skin_id=DEFAULT_SKIN_ID, name="Winamp Classic")
             loaded[fallback.skin_id] = fallback
 
-        self._skins = loaded
-        if self._active_skin_id not in self._skins:
-            self._active_skin_id = (
-                DEFAULT_SKIN_ID if DEFAULT_SKIN_ID in self._skins else next(iter(self._skins))
-            )
-        return self.list_skins()
+        with self._lock:
+            self._skins = loaded
+            if self._active_skin_id not in self._skins:
+                self._active_skin_id = (
+                    DEFAULT_SKIN_ID if DEFAULT_SKIN_ID in self._skins else next(iter(self._skins))
+                )
+            return self.list_skins()
 
     def list_skins(self) -> list[Skin]:
         """Devuelve la lista ordenada de skins disponibles (Winamp Classic primero si existe)."""
-        ordered: list[Skin] = []
-        for preferred in PREFERRED_SKIN_ORDER:
-            if preferred in self._skins:
-                ordered.append(self._skins[preferred])
-        for skin_id, skin in self._skins.items():
-            if skin_id not in PREFERRED_SKIN_ORDER:
-                ordered.append(skin)
-        return ordered
+        with self._lock:
+            ordered: list[Skin] = []
+            for preferred in PREFERRED_SKIN_ORDER:
+                if preferred in self._skins:
+                    ordered.append(self._skins[preferred])
+            for skin_id, skin in self._skins.items():
+                if skin_id not in PREFERRED_SKIN_ORDER:
+                    ordered.append(skin)
+            return ordered
 
     @property
     def active_skin(self) -> Skin:
-        base = self._skins[self._active_skin_id]
-        changes: dict[str, Any] = {}
-        if self._custom_bg_override is not None:
-            changes["bg_image"] = str(self._custom_bg_override)
-        if self._bg_opacity_override is not None:
-            changes["bg_image_opacity"] = self._bg_opacity_override
-        return replace(base, **changes) if changes else base
+        with self._lock:
+            base = self._skins[self._active_skin_id]
+            changes: dict[str, Any] = {}
+            if self._custom_bg_override is not None:
+                changes["bg_image"] = str(self._custom_bg_override)
+            if self._bg_opacity_override is not None:
+                changes["bg_image_opacity"] = self._bg_opacity_override
+            return replace(base, **changes) if changes else base
 
     @property
     def bg_opacity_override(self) -> Optional[float]:
-        return self._bg_opacity_override
+        with self._lock:
+            return self._bg_opacity_override
 
     def set_bg_opacity(self, opacity: Optional[float]) -> Skin:
         """Fija (0.0-1.0) o quita (`None`) la opacidad personalizada del fondo."""
-        if opacity is None:
-            self._bg_opacity_override = None
-        else:
-            self._bg_opacity_override = max(0.0, min(1.0, float(opacity)))
-        return self.active_skin
+        with self._lock:
+            if opacity is None:
+                self._bg_opacity_override = None
+            else:
+                self._bg_opacity_override = max(0.0, min(1.0, float(opacity)))
+            return self.active_skin
 
     @property
     def custom_bg_image(self) -> str:
         """Ruta del fondo personalizado activo o cadena vacía si no hay ninguno."""
-        return str(self._custom_bg_override) if self._custom_bg_override else ""
+        with self._lock:
+            return str(self._custom_bg_override) if self._custom_bg_override else ""
 
     def select_skin(self, skin_id: str) -> Skin:
         """Cambia el skin activo por `skin_id` (o nombre visible) sin reiniciar audio."""
-        if skin_id in self._skins:
-            self._active_skin_id = skin_id
-        else:
-            for sid, skin in self._skins.items():
-                if skin.name.lower() == skin_id.lower():
-                    self._active_skin_id = sid
-                    break
+        with self._lock:
+            if skin_id in self._skins:
+                self._active_skin_id = skin_id
             else:
-                raise KeyError(f"Skin no encontrado: {skin_id!r}")
+                for sid, skin in self._skins.items():
+                    if skin.name.lower() == skin_id.lower():
+                        self._active_skin_id = sid
+                        break
+                else:
+                    raise KeyError(f"Skin no encontrado: {skin_id!r}")
 
-        return self.active_skin
+            return self.active_skin
 
     def cycle_skin(self) -> Skin:
         """Avanza al siguiente skin disponible en orden circular."""
-        skins = self.list_skins()
-        ids = [s.skin_id for s in skins]
-        idx = ids.index(self._active_skin_id) if self._active_skin_id in ids else 0
-        next_id = ids[(idx + 1) % len(ids)]
-        return self.select_skin(next_id)
+        with self._lock:
+            skins = self.list_skins()
+            ids = [s.skin_id for s in skins]
+            idx = ids.index(self._active_skin_id) if self._active_skin_id in ids else 0
+            next_id = ids[(idx + 1) % len(ids)]
+            return self.select_skin(next_id)
 
     def set_custom_bg_image(self, image_path: Optional[str | Path]) -> Skin:
         """Aplica o quita (`None`) una imagen de fondo personalizada sobre el skin activo."""
-        if not image_path:
-            self._custom_bg_override = None
-        else:
-            candidate = Path(image_path)
-            if not candidate.is_file():
-                raise FileNotFoundError(f"Imagen de fondo no encontrada: {candidate}")
-            self._custom_bg_override = candidate
-        return self.active_skin
+        with self._lock:
+            if not image_path:
+                self._custom_bg_override = None
+            else:
+                candidate = Path(image_path)
+                if not candidate.is_file():
+                    raise FileNotFoundError(f"Imagen de fondo no encontrada: {candidate}")
+                if candidate.suffix.lower() not in ALLOWED_BG_EXTENSIONS:
+                    logger.warning(
+                        "bg_image personalizado rechazado (extensión no permitida): %s",
+                        candidate.name,
+                    )
+                    raise ValueError(
+                        f"Extensión de imagen de fondo no permitida ({candidate.suffix or 'sin extensión'}): {candidate.name}"
+                    )
+                self._custom_bg_override = candidate
+            return self.active_skin
 
     def resolve_bg_image_path(self, skin: Optional[Skin] = None) -> Optional[Path]:
         """Resuelve la ruta real de `bg_image` bloqueando path traversal en rutas de skins `.json`.
 
-        - Override elegido por el usuario (prefs / selector): se acepta cualquier archivo existente.
+        - Override elegido por el usuario (prefs / selector): se acepta cualquier imagen existente
+          con extensión en `ALLOWED_BG_EXTENSIONS`.
         - `bg_image` declarado en un skin: debe ser una imagen dentro de `skins/`, el directorio de
           datos o el bundle (`..` o rutas absolutas externas se rechazan).
         """
-        target = skin or self.active_skin
+        with self._lock:
+            target = skin or self.active_skin
+            override = self._custom_bg_override
+
         raw = (target.bg_image or "").strip()
         if not raw:
             return None
 
-        override = self._custom_bg_override
         if override is not None and Path(raw) == override:
+            if override.suffix.lower() not in ALLOWED_BG_EXTENSIONS:
+                return None
             return override if override.is_file() else None
 
         return self.resolve_skin_declared_bg(raw)

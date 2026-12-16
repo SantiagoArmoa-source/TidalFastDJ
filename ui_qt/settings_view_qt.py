@@ -727,7 +727,8 @@ class SettingsViewWidget(QWidget):
         try:
             raw = snap if snap is not None else self._ui.cb.on_get_settings_snapshot()
             return raw if isinstance(raw, dict) else {}
-        except Exception:
+        except Exception as exc:
+            logger.debug("Snapshot de configuración no disponible: %s", exc)
             return {}
 
     def refresh_from_snapshot(self, snap: Optional[dict[str, Any]] = None) -> None:
@@ -903,6 +904,7 @@ class SettingsViewWidget(QWidget):
                 if not self._closed:
                     self._sig_gemini_models.emit(found, "")
             except Exception as exc:
+                logger.debug("Error consultando catálogo de modelos Gemini: %s", exc)
                 if not self._closed:
                     self._sig_gemini_models.emit([], str(exc))
 
@@ -924,8 +926,8 @@ class SettingsViewWidget(QWidget):
         if self._ui.cb.on_gemini_models_discovered is not None:
             try:
                 self._ui.cb.on_gemini_models_discovered(list(found))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Error aplicando modelos Gemini descubiertos en backend: %s", exc)
         self.lbl_creds_status.setText(tr("settings.gemini_models_loaded", count=len(found)))
 
     def test_gemini_model_async(self) -> None:
@@ -979,6 +981,7 @@ class SettingsViewWidget(QWidget):
             try:
                 self._ui.cb.on_credentials_saved(api_key, model)
             except Exception as exc:
+                logger.warning("Credenciales guardadas pero callback on_credentials_saved falló: %s", exc)
                 self.lbl_creds_status.setText(tr("settings.creds_saved_warn", error=exc))
                 return
         self.refresh_stats()
@@ -1136,8 +1139,8 @@ class SettingsViewWidget(QWidget):
                 res = self._ui.cb.on_get_runtime_cache_stats()
                 if isinstance(res, dict):
                     return res
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Error leyendo estadísticas de caché en runtime: %s", exc)
         return {}
 
     def _render_cache_labels(self) -> None:
@@ -1176,8 +1179,8 @@ class SettingsViewWidget(QWidget):
         if self._ui.cb.on_clear_runtime_caches is not None:
             try:
                 self._ui.cb.on_clear_runtime_caches("preload")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Error limpiando caché de precarga en runtime: %s", exc)
         self._last_runtime_cache_stats = self._read_runtime_cache_stats()
         self._render_cache_labels()
         self.lbl_cache_feedback.setText(tr("settings.cache_preload_freed", size=format_size(prev_bytes)))
@@ -1235,8 +1238,8 @@ class SettingsViewWidget(QWidget):
         if self._ui.cb.on_clear_runtime_caches is not None:
             try:
                 self._ui.cb.on_clear_runtime_caches(key)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Error limpiando caché en runtime (%s): %s", key, exc)
         if isinstance(updated, dict):
             self._on_cache_stats_ready(updated)
         if isinstance(freed, CacheStats):
@@ -1335,6 +1338,7 @@ class SettingsViewWidget(QWidget):
                 if not self._closed:
                     self._sig_edge_voices.emit(voices, "")
             except Exception as exc:
+                logger.debug("Error consultando catálogo de voces Edge TTS: %s", exc)
                 if not self._closed:
                     self._sig_edge_voices.emit([], str(exc))
 

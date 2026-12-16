@@ -336,8 +336,8 @@ class AudioEngine:
         """Reabre la salida de audio de `music_player` sin cortar la canción actual."""
         try:
             self.music_player.command("ao-reload")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("No se pudo reabrir la salida de audio (ao-reload): %s", exc)
 
     # ------------------------------------------------------------------
     # Reproducción de música (URL directa o Manifiesto MPEG-DASH)
@@ -378,8 +378,8 @@ class AudioEngine:
             self.music_player.start = (
                 f"+{float(start_seconds):.2f}" if start_seconds and start_seconds > 0.5 else "none"
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("No se pudo establecer start offset en libmpv: %s", exc)
         self.music_player.pause = bool(start_paused)
         self.music_player.play(playback_target)
 

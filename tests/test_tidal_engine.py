@@ -420,6 +420,102 @@ class TidalEngineTests(unittest.TestCase):
                     eng.get_track_stream(123)
                 self.assertEqual(stream_attempts, 1)
 
+    def test_track_cache_real_lru_and_injection_and_401_unlocks_quality_lock(self) -> None:
+        import tidal_engine as te
+
+        with tempfile.TemporaryDirectory(prefix="tf_lru_") as tmp:
+            tmp_dir = Path(tmp)
+            sess_path = tmp_dir / "session.json"
+            custom_cache = tmp_dir / "custom_track_cache.json"
+            sub_dir = tmp_dir / "sub"
+            sub_dir.mkdir()
+            sub_sess = sub_dir / "session.json"
+
+            retry_attempts = {"count": 0}
+            quality_locked_during_refresh: list[bool] = []
+
+            class _Retry401Track(_FakeTrackObj):
+                def get_stream(self):
+                    assert self._engine_ref is not None
+                    assert self._engine_ref._quality_lock.locked()
+                    retry_attempts["count"] += 1
+                    if retry_attempts["count"] == 1:
+                        raise RuntimeError("401 Unauthorized: token expired")
+                    return super().get_stream()
+
+            class FakeSession:
+                def __init__(self, config=None):
+                    self.config = config
+                    self.token_type = "Bearer"
+                    self.access_token = "tok_1"
+                    self.refresh_token = "ref_1"
+                    self.expiry_time = None
+                    self.session_id = "sid"
+                    self.user = SimpleNamespace(id=1)
+
+                def check_login(self) -> bool:
+                    quality_locked_during_refresh.append(eng._quality_lock.locked())
+                    return True
+
+                def track(self, tid: int):
+                    return _Retry401Track(tid, f"Song {tid}", f"Artist {tid}", engine_ref=eng)
+
+            with patch("tidal_engine.tidalapi.Session", FakeSession):
+                eng = TidalEngine(session_file=sess_path, track_cache_file=custom_cache)
+                self.assertEqual(eng._track_cache_path, custom_cache)
+
+                eng_sub = TidalEngine(session_file=sub_sess)
+                self.assertEqual(eng_sub._track_cache_path, sub_dir / "track_cache.json")
+                self.assertNotEqual(eng_sub._track_cache_path, te.DEFAULT_TRACK_CACHE_FILE)
+
+                # Poblar MAX_TRACK_CACHE_ENTRIES entradas válidas
+                for i in range(te.MAX_TRACK_CACHE_ENTRIES):
+                    key = f"song {i}|artist {i}"
+                    eng._track_cache[key] = {
+                        "track_id": i + 1,
+                        "title": f"Song {i}",
+                        "artist": f"Artist {i}",
+                        "album": "Alb",
+                        "duration": 180,
+                        "cover_url": None,
+                        "audio_quality": "LOSSLESS",
+                        "explicit": False,
+                    }
+
+                # Acierto de lectura en key 0 renueva su posición LRU
+                hit = eng.search_track_scored("Artist 0", "Song 0", save_cache=False)
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit.track_id, 1)
+
+                # Insertar entrada adicional y podar en _save_track_cache()
+                extra_idx = te.MAX_TRACK_CACHE_ENTRIES
+                eng._track_cache[f"song {extra_idx}|artist {extra_idx}"] = {
+                    "track_id": extra_idx + 1,
+                    "title": f"Song {extra_idx}",
+                    "artist": f"Artist {extra_idx}",
+                    "album": "Alb",
+                    "duration": 180,
+                    "cover_url": None,
+                    "audio_quality": "LOSSLESS",
+                    "explicit": False,
+                }
+                eng._save_track_cache()
+
+                self.assertEqual(len(eng._track_cache), te.MAX_TRACK_CACHE_ENTRIES)
+                self.assertIn("song 0|artist 0", eng._track_cache)
+                self.assertNotIn("song 1|artist 1", eng._track_cache)
+                self.assertTrue(custom_cache.is_file())
+
+                # En 401 dentro de get_track_stream(), _quality_lock NO está retenido durante refresh OAuth
+                eng._authenticated = True
+                eng._persisted_tokens = ("tok_1", "ref_1")
+                info = eng.get_track_stream(42)
+                self.assertEqual(info.url, "https://cdn.example/track.flac")
+                self.assertEqual(retry_attempts["count"], 2)
+                self.assertEqual(quality_locked_during_refresh, [False])
+                self.assertFalse(eng._quality_lock.locked())
+
 
 class PersonalizedHomeTests(unittest.TestCase):
     def test_personalized_home_uses_dj_memory_playlists_dedups_and_rotates(self) -> None:

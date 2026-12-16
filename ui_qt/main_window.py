@@ -1,4 +1,4 @@
-"""Ventana principal PySide6 (Qt 6) para TidalFast DJ v1.0.0."""
+"""Ventana principal PySide6 (Qt 6) para TidalFast DJ."""
 
 from __future__ import annotations
 
@@ -282,7 +282,7 @@ class UIBridge(QObject):
 
 
 class TidalFastQtWindow(QMainWindow):
-    """Ventana principal PySide6 con paridad funcional v1.0.0 y redimensionado nativo."""
+    """Ventana principal PySide6 con paridad funcional y redimensionado nativo."""
 
     def __init__(
         self,

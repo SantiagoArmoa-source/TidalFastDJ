@@ -154,12 +154,20 @@ def _decay_value(score: float, last_ts: float, now_ts: float) -> float:
     return result if math.isfinite(result) else 0.0
 
 
+def _finite_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
 class DJMemory:
     """Almacén persistente thread-safe de memoria musical, afinidades y progresión XP."""
 
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path: Path = Path(path) if path else DEFAULT_MEMORY_FILE
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._data: dict[str, Any] = self._empty_state()
         self._load()
 
@@ -188,30 +196,200 @@ class DJMemory:
     # Persistencia atómica JSON
     # ------------------------------------------------------------------
 
+    @classmethod
+    def _sanitize_loaded_state(cls, raw: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Sanitiza estructura y elementos internos cargados desde JSON descartando entradas corruptas."""
+        base = cls._empty_state()
+        dropped = 0
+
+        for int_key in ("version", "xp", "sets_started", "likes_count", "dislikes_count", "completed_count"):
+            if int_key in raw:
+                val = raw[int_key]
+                if isinstance(val, int) and not isinstance(val, bool):
+                    min_val = 1 if int_key == "version" else 0
+                    base[int_key] = max(min_val, val)
+                else:
+                    dropped += 1
+
+        for list_key, max_len in (
+            ("played", MAX_PLAYED),
+            ("skipped", MAX_SKIPPED),
+            ("completed", MAX_COMPLETED),
+        ):
+            raw_list = raw.get(list_key)
+            if list_key in raw:
+                if isinstance(raw_list, list):
+                    clean_tracks: list[dict[str, Any]] = []
+                    for item in raw_list:
+                        if not isinstance(item, dict):
+                            dropped += 1
+                            continue
+                        raw_id = item.get("id")
+                        title = item.get("title")
+                        artist = item.get("artist")
+                        ts = _finite_float(item.get("ts"))
+                        if (
+                            isinstance(raw_id, bool)
+                            or not isinstance(raw_id, (str, int))
+                            or not str(raw_id).strip()
+                            or not isinstance(title, str)
+                            or not isinstance(artist, str)
+                            or ts is None
+                        ):
+                            dropped += 1
+                            continue
+                        clean_tracks.append(
+                            {"id": str(raw_id), "title": title, "artist": artist, "ts": ts}
+                        )
+                    base[list_key] = clean_tracks[-max_len:]
+                else:
+                    dropped += 1
+
+        if "rejected_vibes" in raw:
+            raw_rej = raw.get("rejected_vibes")
+            if isinstance(raw_rej, list):
+                clean_rej: list[dict[str, Any]] = []
+                for item in raw_rej:
+                    if not isinstance(item, dict):
+                        dropped += 1
+                        continue
+                    vibe = item.get("vibe")
+                    pillar = item.get("pillar", "")
+                    slot = item.get("slot", "")
+                    ts = _finite_float(item["ts"]) if "ts" in item else 0.0
+                    if (
+                        not isinstance(vibe, str)
+                        or not vibe.strip()
+                        or not isinstance(pillar, str)
+                        or not isinstance(slot, str)
+                        or ts is None
+                    ):
+                        dropped += 1
+                        continue
+                    clean_rej.append({"vibe": vibe, "pillar": pillar, "slot": slot, "ts": ts})
+                base["rejected_vibes"] = clean_rej[-MAX_REJECTED_VIBES:]
+            else:
+                dropped += 1
+
+        if "recent_vibes" in raw:
+            raw_rv = raw.get("recent_vibes")
+            if isinstance(raw_rv, list):
+                clean_rv: list[dict[str, Any]] = []
+                for item in raw_rv:
+                    if not isinstance(item, dict):
+                        dropped += 1
+                        continue
+                    vibe = item.get("vibe")
+                    tag = item.get("tag", "")
+                    pillar = item.get("pillar", "")
+                    slot = item.get("slot", "")
+                    ts = _finite_float(item["ts"]) if "ts" in item else 0.0
+                    if (
+                        not isinstance(vibe, str)
+                        or not isinstance(tag, str)
+                        or not isinstance(pillar, str)
+                        or not isinstance(slot, str)
+                        or ts is None
+                    ):
+                        dropped += 1
+                        continue
+                    clean_rv.append({"vibe": vibe, "tag": tag, "pillar": pillar, "slot": slot, "ts": ts})
+                base["recent_vibes"] = clean_rv[-MAX_RECENT_VIBES:]
+            else:
+                dropped += 1
+
+        if "recent_pillars" in raw:
+            raw_rp = raw.get("recent_pillars")
+            if isinstance(raw_rp, list):
+                clean_rp: list[str] = []
+                for item in raw_rp:
+                    if isinstance(item, str) and item.strip():
+                        clean_rp.append(item)
+                    else:
+                        dropped += 1
+                base["recent_pillars"] = clean_rp[-MAX_RECENT_PILLARS:]
+            else:
+                dropped += 1
+
+        for bucket_key, label_field, max_items in (
+            ("artist_scores", "name", MAX_ARTIST_SCORES),
+            ("vibe_scores", "label", MAX_VIBE_SCORES),
+        ):
+            if bucket_key in raw:
+                raw_bucket = raw.get(bucket_key)
+                if isinstance(raw_bucket, dict):
+                    clean_bucket: dict[str, dict[str, Any]] = {}
+                    for k, entry in raw_bucket.items():
+                        if not isinstance(k, str) or not k.strip() or not isinstance(entry, dict):
+                            dropped += 1
+                            continue
+                        label = entry.get(label_field)
+                        score = _finite_float(entry.get("score"))
+                        ts = _finite_float(entry.get("ts"))
+                        if not isinstance(label, str) or not label.strip() or score is None or ts is None:
+                            dropped += 1
+                            continue
+                        clean_bucket[k] = {label_field: label, "score": score, "ts": ts}
+                        if len(clean_bucket) >= max_items:
+                            break
+                    base[bucket_key] = clean_bucket
+                else:
+                    dropped += 1
+
+        for slot_key in ("slot_pillars", "slot_vibes"):
+            if slot_key in raw:
+                raw_slots = raw.get(slot_key)
+                if isinstance(raw_slots, dict):
+                    clean_slots: dict[str, dict[str, dict[str, float]]] = {slot: {} for slot in TIME_SLOTS}
+                    for slot_name, sub in raw_slots.items():
+                        if not isinstance(slot_name, str) or not slot_name.strip() or not isinstance(sub, dict):
+                            dropped += 1
+                            continue
+                        clean_sub: dict[str, dict[str, float]] = {}
+                        for k, entry in sub.items():
+                            if not isinstance(k, str) or not k.strip() or not isinstance(entry, dict):
+                                dropped += 1
+                                continue
+                            score = _finite_float(entry.get("score"))
+                            ts = _finite_float(entry.get("ts"))
+                            if score is None or ts is None:
+                                dropped += 1
+                                continue
+                            clean_sub[k] = {"score": score, "ts": ts}
+                        clean_slots[slot_name] = clean_sub
+                    base[slot_key] = clean_slots
+                else:
+                    dropped += 1
+
+        return base, dropped
+
     def _load(self) -> None:
         if not self.path.is_file():
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                base = self._empty_state()
-                for key in base:
-                    if key in raw and isinstance(raw[key], type(base[key])):
-                        base[key] = raw[key]
-                for slot in TIME_SLOTS:
-                    base["slot_pillars"].setdefault(slot, {})
-                    base["slot_vibes"].setdefault(slot, {})
-                self._data = base
+                sanitized, dropped = self._sanitize_loaded_state(raw)
+                if dropped > 0:
+                    logger.warning(
+                        "Descartadas %d entradas malformadas al cargar %s.",
+                        dropped,
+                        self.path,
+                    )
+                with self._lock:
+                    self._data = sanitized
         except Exception as exc:
             logger.warning("No se pudo cargar %s (%s); iniciando memoria limpia.", self.path, exc)
 
     def save(self) -> None:
-        """Persiste el estado en disco de forma atómica con archivo temporal único."""
-        with self._lock:
-            atomic_write_text(
-                self.path,
-                json.dumps(self._data, ensure_ascii=False, indent=2),
-            )
+        """Persiste el estado en disco de forma atómica sin retener `_lock` durante la E/S."""
+        with self._io_lock:
+            with self._lock:
+                payload = json.dumps(self._data, ensure_ascii=False, indent=2)
+            try:
+                atomic_write_text(self.path, payload)
+            except OSError as exc:
+                logger.warning("No se pudo guardar %s: %s", self.path, exc)
 
     # ------------------------------------------------------------------
     # Progresión RPG (XP y Nivel)

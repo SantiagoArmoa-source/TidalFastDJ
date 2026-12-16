@@ -1239,7 +1239,8 @@ class DJBrain:
     ) -> Any:
         models_to_try = self._ordered_available_models()
         if not models_to_try:
-            self.fallback_active = True
+            with self._lock:
+                self.fallback_active = True
             raise BrainError("No hay modelos Gemini disponibles (todos en cooldown o deshabilitados).")
 
         last_exc: Optional[Exception] = None

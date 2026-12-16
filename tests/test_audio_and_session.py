@@ -404,6 +404,63 @@ class AudioAndSessionTests(unittest.TestCase):
                 finally:
                     eng.close()
 
+    def test_voice_engine_cache_hit_vs_prune_concurrency(self) -> None:
+        import os
+        from voice_engine import MAX_CACHED_MP3, VoiceEngine
+
+        with tempfile.TemporaryDirectory(prefix="tf_voice_race_") as tmp:
+            cache_dir = Path(tmp) / "vcache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            ve = VoiceEngine(MagicMock(), cache_dir=cache_dir)
+
+            text = "Hola prueba concurrente"
+            target = ve._cache_path_for(ve.voice_name, ve.rate, text)
+            base_mtime = time.time() - 500.0
+            for i in range(MAX_CACHED_MP3 + 10):
+                p = cache_dir / f"stale_{i:02d}.mp3"
+                p.write_bytes(b"MP3DATA" * 80)
+                os.utime(p, (base_mtime + i, base_mtime + i))
+
+            # El target tiene el mtime más reciente para permanecer en los top 16
+            target.write_bytes(b"MP3TARGET" * 80)
+            now = time.time() + 10.0
+            os.utime(target, (now, now))
+
+            errors: list[Exception] = []
+            barrier = threading.Barrier(6)
+
+            def synth_worker() -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    for _ in range(25):
+                        res = ve.synthesize(text)
+                        if res != target:
+                            raise AssertionError(f"Ruta inesperada: {res}")
+                except Exception as exc:
+                    errors.append(exc)
+
+            def prune_worker() -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    for _ in range(25):
+                        ve._prune_cache()
+                except Exception as exc:
+                    errors.append(exc)
+
+            with patch("voice_engine.edge_tts.Communicate") as mock_comm:
+                threads = [
+                    *[threading.Thread(target=synth_worker) for _ in range(3)],
+                    *[threading.Thread(target=prune_worker) for _ in range(3)],
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=10.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(mock_comm.call_count, 0)
+                self.assertTrue(target.is_file())
+                self.assertLessEqual(len(list(cache_dir.glob("*.mp3"))), MAX_CACHED_MP3)
+
 
 if __name__ == "__main__":
     unittest.main()

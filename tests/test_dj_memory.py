@@ -122,6 +122,81 @@ class DJMemoryTests(unittest.TestCase):
             self.assertNotIn("Alpha Artist", sampled)
             self.assertEqual(set(sampled), {"Beta Artist", "Gamma Artist"})
 
+    def test_load_sanitizes_corrupt_entries_and_save_handles_oserror_without_holding_lock(self) -> None:
+        import json
+        import threading
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="tf_mem_san_") as tmp:
+            mem_path = Path(tmp) / "dj_memory.json"
+            now = time.time()
+            corrupt_payload = {
+                "xp": "not_an_int",
+                "sets_started": True,
+                "played": [
+                    {"id": "101", "title": "Good Track", "artist": "Good Artist", "ts": now},
+                    "bad_string",
+                    {"id": "102", "title": "Bad TS", "artist": "Art", "ts": "oops"},
+                    {"id": True, "title": "Bool ID", "artist": "Art", "ts": now},
+                    None,
+                ],
+                "skipped": [
+                    {"id": "201", "title": "Skipped Ok", "artist": "Skip Art", "ts": now},
+                    {"id": "202", "title": 999, "artist": "Bad Title", "ts": now},
+                ],
+                "recent_pillars": ["rotacion_y_afines", 42, None, "   "],
+                "artist_scores": {
+                    "good artist": {"name": "Good Artist", "score": 5.5, "ts": now},
+                    "corrupt_str": "not_a_dict",
+                    "corrupt_score": {"name": "Bad", "score": "NaN", "ts": now},
+                },
+                "vibe_scores": {
+                    "groove": {"label": "Groove", "score": 3.0, "ts": now},
+                    "bad": None,
+                },
+                "slot_pillars": {
+                    "noche": {
+                        "rotacion_y_afines": {"score": 2.0, "ts": now},
+                        "bad_entry": "invalid",
+                    },
+                    "tarde": "not_a_dict",
+                },
+            }
+            mem_path.write_text(json.dumps(corrupt_payload), encoding="utf-8")
+
+            mem = dj_memory.DJMemory(path=mem_path)
+            self.assertEqual(mem.xp, 0)
+            self.assertEqual(mem.get_excluded_track_ids(), {"101", "201"})
+            self.assertEqual(mem.get_recent_pillars(count=5), ["rotacion_y_afines"])
+            self.assertEqual([name for name, _ in mem.get_top_affinity_artists()], ["Good Artist"])
+            self.assertEqual(mem.get_top_vibes(), ["Groove"])
+            self.assertGreater(mem.get_slot_pillar_weight("rotacion_y_afines", "noche"), 1.0)
+            stats = mem.get_stats()
+            self.assertEqual(stats["sets_started"], 0)
+            self.assertEqual(stats["played_history_count"], 1)
+
+            # Verificar desde un SEGUNDO hilo que mem._lock NO está retenido durante atomic_write_text
+            other_thread_acquired: list[bool] = []
+
+            def spy_write(path: Path, content: str) -> None:
+                def probe() -> None:
+                    got = mem._lock.acquire(blocking=False)
+                    if got:
+                        mem._lock.release()
+                    other_thread_acquired.append(got)
+
+                th = threading.Thread(target=probe)
+                th.start()
+                th.join(timeout=2.0)
+
+            with patch("dj_memory.atomic_write_text", side_effect=spy_write):
+                mem.save()
+            self.assertEqual(other_thread_acquired, [True])
+
+            # Verificar que OSError en disco no propaga crash al llamador
+            with patch("dj_memory.atomic_write_text", side_effect=OSError("disk full")):
+                mem.save()
+
 
 if __name__ == "__main__":
     unittest.main()

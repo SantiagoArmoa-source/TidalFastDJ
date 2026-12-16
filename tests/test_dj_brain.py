@@ -459,6 +459,42 @@ class DJBrainTests(unittest.TestCase):
             self.assertFalse(res["fallback_used"])
             self.assertEqual(called_models, [dj_brain.DEFAULT_PRIORITY_MODELS[0]])
 
+    def test_dj_brain_fallback_active_locked_when_all_models_unavailable(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="tf_brain_lock_") as tmp:
+            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+            with patch("dj_brain.genai.Client"):
+                brain = dj_brain.DJBrain(mem, api_key="fake-offline-key", primary_model="auto")
+            for m in list(brain._models):
+                brain._mark_cooldown(m, 3600.0)
+            self.assertFalse(brain.fallback_active)
+
+            errors: list[Exception] = []
+            barrier = threading.Barrier(4)
+
+            def caller() -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    for _ in range(5):
+                        with self.assertRaises(dj_brain.BrainError):
+                            brain._call_gemini_structured(
+                                user_message="ping",
+                                schema=dj_brain.CuratedBlockPlan,
+                                temperature=0.5,
+                            )
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=caller) for _ in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5.0)
+            self.assertEqual(errors, [])
+            with brain._lock:
+                self.assertTrue(brain.fallback_active)
+
 
 if __name__ == "__main__":
     unittest.main()

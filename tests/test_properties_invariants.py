@@ -226,6 +226,41 @@ class PrefsAndAudioPropertyTests(unittest.TestCase):
         for vid, short, desc in catalog:
             self.assertTrue(vid and short and desc)
 
+    @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+    @given(
+        bad_val=st.one_of(st.integers(), st.booleans(), st.none(), st.just(""), st.just("   "), st.lists(st.integers(), max_size=2)),
+        extra_key=st.sampled_from(["_lock", "_closed", "file_path", "_io_lock", "_secret", "unknown_field"]),
+    )
+    def test_prefs_update_whitelist_never_mutates_internal_attrs(self, bad_val, extra_key: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="tf_pref_wl_") as tmp:
+            p = Path(tmp) / "user_prefs.json"
+            prefs = UserPreferences(file_path=p)
+            try:
+                orig_lock = prefs._lock
+                orig_closed = prefs._closed
+                orig_path = prefs.file_path
+                orig_skin = prefs.skin_id
+                orig_voice = prefs.voice_name
+                orig_dev = prefs.audio_device
+
+                prefs.update(
+                    immediate=False,
+                    skin_id=bad_val,
+                    voice_name=bad_val,
+                    audio_device=bad_val,
+                    **{extra_key: bad_val},
+                )
+                self.assertIs(prefs._lock, orig_lock)
+                self.assertEqual(prefs._closed, orig_closed)
+                self.assertEqual(prefs.file_path, orig_path)
+                self.assertEqual(prefs.skin_id, orig_skin)
+                self.assertEqual(prefs.voice_name, orig_voice)
+                self.assertEqual(prefs.audio_device, orig_dev)
+                if extra_key in ("_secret", "unknown_field"):
+                    self.assertFalse(hasattr(prefs, extra_key))
+            finally:
+                prefs.close()
+
     def _assert_prefs_invariants(self, prefs: UserPreferences) -> None:
         self.assertEqual(len(prefs.eq_gains), 10)
         for g in prefs.eq_gains:
@@ -707,3 +742,46 @@ class ConcurrencyAndMathInvariantTests(unittest.TestCase):
             model.modelReset.connect(lambda e=events: e.append("end"))
             call(model)
             self.assertEqual(events, ["begin", "end"])
+
+    @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+    @given(
+        junk_items=st.lists(
+            st.one_of(
+                st.none(),
+                st.booleans(),
+                st.integers(),
+                st.text(max_size=12),
+                st.dictionaries(st.text(max_size=8), st.one_of(st.none(), st.booleans(), st.text(max_size=8)), max_size=4),
+            ),
+            min_size=1,
+            max_size=6,
+        ),
+        bad_scalar=st.one_of(st.none(), st.booleans(), st.text(max_size=8), st.lists(st.integers(), max_size=2)),
+    )
+    def test_dj_memory_load_sanitizes_arbitrary_corrupt_inner_elements(self, junk_items, bad_scalar) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="tf_mem_prop_") as tmp:
+            p = Path(tmp) / "dj_memory.json"
+            now = time.time()
+            payload = {
+                "xp": bad_scalar,
+                "played": [{"id": "1", "title": "Valid", "artist": "Artist", "ts": now}, *junk_items],
+                "skipped": [{"id": "2", "title": "Skip", "artist": "Artist2", "ts": now}, *junk_items],
+                "recent_pillars": ["rotacion_y_afines", *junk_items],
+                "artist_scores": {
+                    "artist": {"name": "Artist", "score": 4.0, "ts": now},
+                    "corrupt": bad_scalar,
+                },
+                "slot_pillars": {
+                    "noche": {"rotacion_y_afines": {"score": 1.5, "ts": now}, "bad": bad_scalar},
+                },
+            }
+            p.write_text(json.dumps(payload, default=str), encoding="utf-8")
+            mem = DJMemory(path=p)
+            self.assertEqual(mem.xp, 0)
+            self.assertIn("1", mem.get_excluded_track_ids())
+            self.assertIn("2", mem.get_excluded_track_ids())
+            self.assertIn("rotacion_y_afines", mem.get_recent_pillars(count=10))
+            stats = mem.get_stats()
+            self.assertIsInstance(stats, dict)

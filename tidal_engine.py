@@ -18,6 +18,7 @@ import re
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -367,6 +368,7 @@ class TidalEngine:
         preferred_quality: Optional[str] = None,
         fallback_quality: Optional[str] = None,
         memory_file: Optional[Path] = None,
+        track_cache_file: Optional[Path] = None,
     ) -> None:
         self.session_file: Path = Path(session_file) if session_file else settings.session_file
         self._memory_file: Path = Path(memory_file) if memory_file else DEFAULT_MEMORY_FILE
@@ -384,7 +386,18 @@ class TidalEngine:
         self.session: tidalapi.Session = tidalapi.Session(config=tidal_config)
 
         # Caché persistente local de temas resueltos (`titulo|artista_principal`)
-        self._track_cache_path: Path = DEFAULT_TRACK_CACHE_FILE
+        if track_cache_file is not None:
+            self._track_cache_path: Path = Path(track_cache_file)
+        elif session_file is not None:
+            try:
+                is_default_sess = Path(session_file).resolve() == settings.session_file.resolve()
+            except OSError:
+                is_default_sess = Path(session_file) == settings.session_file
+            self._track_cache_path = (
+                DEFAULT_TRACK_CACHE_FILE if is_default_sess else Path(session_file).parent / "track_cache.json"
+            )
+        else:
+            self._track_cache_path = DEFAULT_TRACK_CACHE_FILE
         self._authenticated: bool = False
         self._auth_lock = threading.RLock()
         self._persisted_tokens: tuple[Optional[str], Optional[str]] = (None, None)
@@ -394,7 +407,7 @@ class TidalEngine:
         self._nav_cache: dict[str, tuple[float, list[Any]]] = {}
         self._nav_cache_lock = threading.Lock()
         self._track_cache_dirty: bool = False
-        self._track_cache: dict[str, dict[str, Any]] = self._load_track_cache()
+        self._track_cache: OrderedDict[str, dict[str, Any]] = self._load_track_cache()
 
     # ------------------------------------------------------------------
     # Autenticación OAuth Device Flow + Persistencia en session.json
@@ -402,24 +415,27 @@ class TidalEngine:
 
     @property
     def is_authenticated(self) -> bool:
-        return bool(
-            self._authenticated
-            and self.session.user is not None
-            and getattr(self.session.user, "id", None)
-            and self.session.session_id
-            and self.session.access_token
-        )
+        with self._auth_lock:
+            return bool(
+                self._authenticated
+                and self.session.user is not None
+                and getattr(self.session.user, "id", None)
+                and self.session.session_id
+                and self.session.access_token
+            )
 
     def verify_login_remote(self) -> bool:
         """Verifica remotamente contra la API de TIDAL que la sesión sigue activa."""
-        try:
-            ok = bool(self.session.check_login())
-        except Exception:
-            ok = False
-        self._authenticated = ok
-        if ok:
-            self._sync_persisted_session_if_rotated()
-        return ok
+        with self._auth_lock:
+            try:
+                ok = bool(self.session.check_login())
+            except Exception as exc:
+                logger.debug("verify_login_remote falló: %s", exc)
+                ok = False
+            self._authenticated = ok
+            if ok:
+                self._sync_persisted_session_if_rotated()
+            return ok
 
     def authenticate(
         self,
@@ -461,30 +477,33 @@ class TidalEngine:
             if isinstance(expiry_raw, str) and expiry_raw:
                 try:
                     expiry_time = datetime.fromisoformat(expiry_raw)
-                except ValueError:
+                except ValueError as exc:
+                    logger.debug("expiry_time inválido en %s (%r): %s", self.session_file, expiry_raw, exc)
                     expiry_time = None
 
-            loaded = self.session.load_oauth_session(
-                token_type=token_type,
-                access_token=access_token,
-                refresh_token=refresh_token,
-                expiry_time=expiry_time,
-            )
-            if not loaded or not self.session.check_login():
-                logger.info("La sesión guardada expiró o fue revocada.")
-                self._authenticated = False
-                return False
+            with self._auth_lock:
+                loaded = self.session.load_oauth_session(
+                    token_type=token_type,
+                    access_token=access_token,
+                    refresh_token=refresh_token,
+                    expiry_time=expiry_time,
+                )
+                if not loaded or not self.session.check_login():
+                    logger.info("La sesión guardada expiró o fue revocada.")
+                    self._authenticated = False
+                    return False
 
-            self._authenticated = True
-            self._persisted_tokens = (access_token, refresh_token)
-            # Si tidalapi renovó el access_token o rotó refresh_token, persistimos el cambio.
-            if (
-                self.session.access_token != access_token
-                or self.session.refresh_token != refresh_token
-            ):
-                self._save_session()
+                self._authenticated = True
+                self._persisted_tokens = (access_token, refresh_token)
+                # Si tidalapi renovó el access_token o rotó refresh_token, persistimos el cambio.
+                if (
+                    self.session.access_token != access_token
+                    or self.session.refresh_token != refresh_token
+                ):
+                    self._save_session()
 
-            self._set_session_quality(self._preferred_quality)
+            with self._quality_lock:
+                self._set_session_quality(self._preferred_quality)
             logger.info("Sesión de TIDAL restaurada desde %s", self.session_file)
             return True
         except Exception as exc:
@@ -521,13 +540,15 @@ class TidalEngine:
         except Exception as exc:
             raise TidalAuthError(f"La autorización de TIDAL falló o expiró: {exc}") from exc
 
-        if not self.session.check_login():
-            self._authenticated = False
-            raise TidalAuthError("No se pudo verificar la sesión tras el login OAuth.")
+        with self._auth_lock:
+            if not self.session.check_login():
+                self._authenticated = False
+                raise TidalAuthError("No se pudo verificar la sesión tras el login OAuth.")
 
-        self._authenticated = True
-        self._set_session_quality(self._preferred_quality)
-        self._save_session()
+            self._authenticated = True
+            self._save_session()
+        with self._quality_lock:
+            self._set_session_quality(self._preferred_quality)
         logger.info("Login OAuth completado y guardado en %s", self.session_file)
         return True
 
@@ -549,16 +570,17 @@ class TidalEngine:
 
     def _sync_persisted_session_if_rotated(self) -> None:
         """Persiste en `session.json` si `tidalapi` rotó tokens en caliente."""
-        current = (self.session.access_token, self.session.refresh_token)
-        if current[0] and current != self._persisted_tokens:
-            try:
-                self._save_session()
-            except OSError as exc:
-                logger.warning(
-                    "No se pudo sincronizar %s tras rotación de token: %s",
-                    self.session_file,
-                    exc,
-                )
+        with self._auth_lock:
+            current = (self.session.access_token, self.session.refresh_token)
+            if current[0] and current != self._persisted_tokens:
+                try:
+                    self._save_session()
+                except OSError as exc:
+                    logger.warning(
+                        "No se pudo sincronizar %s tras rotación de token: %s",
+                        self.session_file,
+                        exc,
+                    )
 
     def _set_session_quality(self, quality: Any) -> None:
         """Actualiza la calidad de audio en la sesión activa."""
@@ -1225,47 +1247,50 @@ class TidalEngine:
                 continue
         combined_track_seeds = pl_seed_tracks + [tid for tid in mem_seed_ids if tid not in pl_seed_ids]
 
-        def _fetch_sec1() -> Optional[HomeSection]:
+        def _fetch_sec1() -> tuple[Optional[HomeSection], set[int]]:
             local_seen: set[int] = set()
             for seed_artist in chosen_artists[:2]:
                 albs = self._expand_similar_artist_albums(seed_artist, local_seen, limit=10)
                 if len(albs) >= 2:
-                    seen_album_ids.update(local_seen)
                     title = i18n_tr("home.because_you_listened", artist=seed_artist)
-                    return HomeSection(title=title, kind="albums", items=albs)
-            return None
+                    return HomeSection(title=title, kind="albums", items=albs), local_seen
+            return None, local_seen
 
-        def _fetch_sec2() -> Optional[HomeSection]:
+        def _fetch_sec2() -> tuple[Optional[HomeSection], set[int]]:
             if not combined_track_seeds:
-                return None
+                return None, set()
             local_seen_t: set[int] = set()
             radio_tracks = self._expand_track_radio(
                 combined_track_seeds[:4],
-                excluded_ids=recent_ids | pl_seed_ids,
-                excluded_keys=recent_keys,
+                excluded_ids=set(recent_ids) | set(pl_seed_ids),
+                excluded_keys=set(recent_keys),
                 seen_track_ids=local_seen_t,
                 limit=9,
             )
-            seen_track_ids.update(local_seen_t)
             if not radio_tracks:
-                return None
+                return None, local_seen_t
             sec_title = (
                 i18n_tr("home.inspired_by", playlist=pl_title_for_section)
                 if pl_seed_tracks and pl_title_for_section
                 else i18n_tr("home.radar_for_you")
             )
-            return HomeSection(title=sec_title, kind="tracks", items=radio_tracks)
+            return HomeSection(title=sec_title, kind="tracks", items=radio_tracks), local_seen_t
 
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="TidalFast-Home") as home_pool:
             fut1 = home_pool.submit(_fetch_sec1)
             fut2 = home_pool.submit(_fetch_sec2)
-            for fut in (fut1, fut2):
+            for label, fut, target_seen in (
+                ("sec1", fut1, seen_album_ids),
+                ("sec2", fut2, seen_track_ids),
+            ):
                 try:
-                    sec = fut.result(timeout=18)
+                    sec, local_ids = fut.result(timeout=18)
+                    target_seen.update(local_ids)
                     if sec is not None:
                         personalized.append(sec)
                         seen_titles.add(sec.title.lower())
-                except Exception:
+                except Exception as exc:
+                    logger.debug("Fallo obteniendo sección de inicio %s: %s", label, exc)
                     continue
 
         # Sección 3 (Álbumes o Mixes): "Más para descubrir"
@@ -1283,7 +1308,8 @@ class TidalEngine:
                             if s_alb.album_id and s_alb.album_id not in seen_album_ids:
                                 seen_album_ids.add(s_alb.album_id)
                                 discover_albums.append(s_alb)
-                except Exception:
+                except Exception as exc:
+                    logger.debug("Error expandiendo álbumes similares para track %s: %s", tr.track_id, exc)
                     continue
         if len(discover_albums) < 2 and len(chosen_artists) >= 2:
             discover_albums.extend(
@@ -1303,8 +1329,8 @@ class TidalEngine:
                     title = i18n_tr("home.more_to_discover")
                     personalized.append(HomeSection(title=title, kind="mixes", items=mixes[:10]))
                     seen_titles.add(title.lower())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Fallback get_user_mixes en sección 3 falló: %s", exc)
 
         # Rotar orden de secciones secundarias si hay >=3 para dinamismo
         if len(personalized) >= 3 and random.random() < 0.5:
@@ -1536,75 +1562,84 @@ class TidalEngine:
             fb_name = self.fallback_quality_name
             fb_enum = self._fallback_quality
 
-            quality_chain: list[tuple[str, Any]] = [(pref_name, pref_enum)]
-            if fb_name != pref_name:
-                quality_chain.append((fb_name, fb_enum))
-            # Cascada descendente adicional por si falla incluso el fallback primario
-            if pref_name in QUALITY_FALLBACK_ORDER:
-                start_idx = QUALITY_FALLBACK_ORDER.index(pref_name)
-                for candidate_name in QUALITY_FALLBACK_ORDER[start_idx + 1 :]:
-                    if all(lbl != candidate_name for lbl, _ in quality_chain):
-                        try:
-                            quality_chain.append((candidate_name, _resolve_quality(candidate_name)))
-                        except Exception:
-                            pass
-
-            last_error: Optional[Exception] = None
-            stream_info: Optional[StreamInfo] = None
-            try:
-                for idx, (quality_label, quality_enum) in enumerate(quality_chain):
-                    self._set_session_quality(quality_enum)
+        quality_chain: list[tuple[str, Any]] = [(pref_name, pref_enum)]
+        if fb_name != pref_name:
+            quality_chain.append((fb_name, fb_enum))
+        # Cascada descendente adicional por si falla incluso el fallback primario
+        if pref_name in QUALITY_FALLBACK_ORDER:
+            start_idx = QUALITY_FALLBACK_ORDER.index(pref_name)
+            for candidate_name in QUALITY_FALLBACK_ORDER[start_idx + 1 :]:
+                if all(lbl != candidate_name for lbl, _ in quality_chain):
                     try:
-                        stream = track.get_stream()
-                        stream_info = self._parse_stream(
-                            stream,
-                            metadata,
-                            requested_quality=quality_label,
-                        )
-                        break
+                        quality_chain.append((candidate_name, _resolve_quality(candidate_name)))
                     except Exception as exc:
-                        if self._is_auth_error(exc):
-                            with self._auth_lock:
-                                refreshed = self.verify_login_remote()
-                            if refreshed:
-                                try:
-                                    refreshed_track = self.session.track(int(metadata.track_id))
+                        logger.debug("Calidad candidata %s no disponible: %s", candidate_name, exc)
+
+        last_error: Optional[Exception] = None
+        stream_info: Optional[StreamInfo] = None
+        try:
+            for idx, (quality_label, quality_enum) in enumerate(quality_chain):
+                try:
+                    # Invariante tidalapi: session.config.quality es estado mutable compartido
+                    # en self.session, por lo que `_set_session_quality` + `track.get_stream()`
+                    # deben serializarse con `_quality_lock` en llamadas concurrentes.
+                    # Liberamos `_quality_lock` antes de `_parse_stream()` y antes de cualquier
+                    # refresh OAuth (`_auth_lock`) para evitar anidamiento/inversión de locks.
+                    with self._quality_lock:
+                        self._set_session_quality(quality_enum)
+                        stream = track.get_stream()
+                    stream_info = self._parse_stream(
+                        stream,
+                        metadata,
+                        requested_quality=quality_label,
+                    )
+                    break
+                except Exception as exc:
+                    if self._is_auth_error(exc):
+                        with self._auth_lock:
+                            refreshed = self.verify_login_remote()
+                        if refreshed:
+                            try:
+                                refreshed_track = self.session.track(int(metadata.track_id))
+                                with self._quality_lock:
+                                    self._set_session_quality(quality_enum)
                                     stream = refreshed_track.get_stream()
-                                    stream_info = self._parse_stream(
-                                        stream,
-                                        metadata,
-                                        requested_quality=quality_label,
-                                    )
-                                    break
-                                except Exception as retry_exc:
-                                    if self._is_auth_error(retry_exc):
-                                        raise TidalAuthError(
-                                            f"Sesión de TIDAL expirada o inválida (401) para '{metadata.title}': {retry_exc}"
-                                        ) from retry_exc
-                                    exc = retry_exc
-                            else:
-                                raise TidalAuthError(
-                                    f"Sesión de TIDAL expirada o inválida (401) para '{metadata.title}': {exc}"
-                                ) from exc
-                        last_error = exc
-                        if idx < len(quality_chain) - 1:
-                            next_label = quality_chain[idx + 1][0]
-                            logger.warning(
-                                "Fallo obteniendo stream %s para '%s' (%s). Fallback automático a %s.",
-                                quality_label,
-                                metadata.title,
-                                exc,
-                                next_label,
-                            )
+                                stream_info = self._parse_stream(
+                                    stream,
+                                    metadata,
+                                    requested_quality=quality_label,
+                                )
+                                break
+                            except Exception as retry_exc:
+                                if self._is_auth_error(retry_exc):
+                                    raise TidalAuthError(
+                                        f"Sesión de TIDAL expirada o inválida (401) para '{metadata.title}': {retry_exc}"
+                                    ) from retry_exc
+                                exc = retry_exc
                         else:
-                            logger.error(
-                                "No se pudo obtener stream en calidad %s para '%s': %s",
-                                quality_label,
-                                metadata.title,
-                                exc,
-                            )
-            finally:
-                # Restauramos siempre la calidad preferida vigente para las siguientes pistas.
+                            raise TidalAuthError(
+                                f"Sesión de TIDAL expirada o inválida (401) para '{metadata.title}': {exc}"
+                            ) from exc
+                    last_error = exc
+                    if idx < len(quality_chain) - 1:
+                        next_label = quality_chain[idx + 1][0]
+                        logger.warning(
+                            "Fallo obteniendo stream %s para '%s' (%s). Fallback automático a %s.",
+                            quality_label,
+                            metadata.title,
+                            exc,
+                            next_label,
+                        )
+                    else:
+                        logger.error(
+                            "No se pudo obtener stream en calidad %s para '%s': %s",
+                            quality_label,
+                            metadata.title,
+                            exc,
+                        )
+        finally:
+            # Restauramos siempre la calidad preferida vigente para las siguientes pistas.
+            with self._quality_lock:
                 self._set_session_quality(self._preferred_quality)
 
         if stream_info is not None:
@@ -1716,14 +1751,35 @@ class TidalEngine:
     # Perfil musical, muestreo dinámico, caché y resolución en 3 pasadas
     # ------------------------------------------------------------------
 
-    def _load_track_cache(self) -> dict[str, dict[str, Any]]:
+    def _touch_track_cache_locked(self, key: str) -> None:
+        """Renueva la posición LRU de `key` asumiendo `self._cache_lock` adquirido."""
+        if key not in self._track_cache:
+            return
+        if isinstance(self._track_cache, OrderedDict):
+            self._track_cache.move_to_end(key)
+        else:
+            val = self._track_cache.pop(key)
+            self._track_cache[key] = val
+
+    def _prune_track_cache_locked(self) -> None:
+        """Poda las entradas menos usadas recientemente por encima de `MAX_TRACK_CACHE_ENTRIES`."""
+        if len(self._track_cache) <= MAX_TRACK_CACHE_ENTRIES:
+            return
+        if isinstance(self._track_cache, OrderedDict):
+            while len(self._track_cache) > MAX_TRACK_CACHE_ENTRIES:
+                self._track_cache.popitem(last=False)
+        else:
+            keys = list(self._track_cache.keys())[-MAX_TRACK_CACHE_ENTRIES:]
+            self._track_cache = OrderedDict((k, self._track_cache[k]) for k in keys)
+
+    def _load_track_cache(self) -> OrderedDict[str, dict[str, Any]]:
         if not self._track_cache_path.is_file():
-            return {}
+            return OrderedDict()
         try:
             raw = json.loads(self._track_cache_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
-                return {}
-            cleaned: dict[str, dict[str, Any]] = {}
+                return OrderedDict()
+            cleaned: OrderedDict[str, dict[str, Any]] = OrderedDict()
             purged = 0
             for key, entry in raw.items():
                 if not isinstance(key, str) or not isinstance(entry, dict) or "|" not in key:
@@ -1739,6 +1795,8 @@ class TidalEngine:
                     cleaned[key] = entry
                 else:
                     purged += 1
+            while len(cleaned) > MAX_TRACK_CACHE_ENTRIES:
+                cleaned.popitem(last=False)
             if purged > 0:
                 logger.info("Limpiadas %d entradas envenenadas de track_cache.json.", purged)
                 try:
@@ -1747,23 +1805,22 @@ class TidalEngine:
                         json.dumps(cleaned, ensure_ascii=False),
                     )
                 except OSError as exc:
-                    logger.debug("No se pudo persistir track_cache limpio: %s", exc)
+                    logger.warning("No se pudo persistir track_cache limpio: %s", exc)
             return cleaned
-        except Exception:
-            return {}
+        except Exception as exc:
+            logger.warning("No se pudo cargar %s (%s); iniciando track_cache vacío.", self._track_cache_path, exc)
+            return OrderedDict()
 
     def _save_track_cache(self) -> None:
         with self._cache_io_lock:
             with self._cache_lock:
-                if len(self._track_cache) > MAX_TRACK_CACHE_ENTRIES:
-                    keys = list(self._track_cache.keys())[-MAX_TRACK_CACHE_ENTRIES:]
-                    self._track_cache = {k: self._track_cache[k] for k in keys}
+                self._prune_track_cache_locked()
                 payload = json.dumps(self._track_cache, ensure_ascii=False)
                 self._track_cache_dirty = False
             try:
                 atomic_write_text(self._track_cache_path, payload)
             except OSError as exc:
-                logger.debug("No se pudo guardar track_cache: %s", exc)
+                logger.warning("No se pudo guardar track_cache en %s: %s", self._track_cache_path, exc)
 
     def get_taste_profile(self) -> dict[str, list[str]]:
         """Construye el perfil musical del usuario desde TIDAL.
@@ -1928,7 +1985,8 @@ class TidalEngine:
         cache_key = f"{normalize_key(title)}|{normalize_key(p_artist)}"
 
         with self._cache_lock:
-            cached = self._track_cache.get(cache_key)
+            raw_cached = self._track_cache.get(cache_key)
+            cached = dict(raw_cached) if raw_cached is not None else None
         if cached is not None:
             if _is_valid_track_match(
                 artist,
@@ -1936,6 +1994,8 @@ class TidalEngine:
                 str(cached.get("artist", "")),
                 str(cached.get("title", "")),
             ):
+                with self._cache_lock:
+                    self._touch_track_cache_locked(cache_key)
                 return TrackMetadata(
                     track_id=int(cached["track_id"]),
                     title=str(cached["title"]),
@@ -1974,6 +2034,8 @@ class TidalEngine:
                 "audio_quality": best.audio_quality,
                 "explicit": best.explicit,
             }
+            self._touch_track_cache_locked(cache_key)
+            self._prune_track_cache_locked()
             self._track_cache_dirty = True
         if save_cache:
             self._save_track_cache()

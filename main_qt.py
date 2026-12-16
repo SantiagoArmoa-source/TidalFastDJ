@@ -104,7 +104,7 @@ def _format_quality_badge(stream_info: StreamInfo) -> str:
 
 
 class TidalFastQtApp:
-    """Controlador principal de TidalFast AI DJ v1.0.0 (PySide6)."""
+    """Controlador principal de TidalFast AI DJ (PySide6)."""
 
     def __init__(self, app: QApplication) -> None:
         self.app = app
