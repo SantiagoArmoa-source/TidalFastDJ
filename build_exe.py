@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +30,16 @@ COMPANY_NAME = "Santiago Armoa"
 PRODUCT_NAME = "TidalFast DJ"
 FILE_DESCRIPTION = "TidalFast DJ - Desktop TIDAL Player"
 COPYRIGHT_TEXT = "Copyright (c) 2026 Santiago Armoa (MIT License)"
+
+USER_DATA_FILES: tuple[str, ...] = (
+    ".env",
+    "session.json",
+    "dj_memory.db",
+    "dj_memory.json",
+    "track_cache.json",
+    "user_prefs.json",
+)
+SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm")
 
 NUITKA_INCLUDE_MODULES: tuple[str, ...] = (
     "tidalapi",
@@ -135,23 +147,53 @@ def _stop_running_local_instances() -> None:
         pass
 
 
-def _snapshot_existing_user_data() -> Path:
+def _db_bundle_mtime(db_path: Path) -> float:
+    """Devuelve el mtime más reciente considerando el `.db` y sus sidecars `-wal`/`-shm`."""
+    candidates = [db_path] + [db_path.with_name(f"{db_path.name}{suf}") for suf in SQLITE_SIDECAR_SUFFIXES]
+    return max(p.stat().st_mtime for p in candidates if p.is_file())
+
+
+def _snapshot_sqlite_db(src_db: Path, dst_db: Path) -> None:
+    """Crea una copia consistente de `dj_memory.db` (con WAL incluido) mediante SQLite backup API."""
+    try:
+        src_uri = f"{src_db.resolve().as_uri()}?mode=ro"
+        with (
+            closing(sqlite3.connect(src_uri, uri=True, timeout=5.0)) as src_conn,
+            closing(sqlite3.connect(dst_db, timeout=5.0)) as dst_conn,
+        ):
+            src_conn.backup(dst_conn)
+    except (sqlite3.Error, ValueError):
+        if dst_db.exists():
+            dst_db.unlink(missing_ok=True)
+        shutil.copy2(src_db, dst_db)
+        for suf in SQLITE_SIDECAR_SUFFIXES:
+            sidecar = src_db.with_name(f"{src_db.name}{suf}")
+            if sidecar.is_file():
+                shutil.copy2(sidecar, dst_db.with_name(f"{dst_db.name}{suf}"))
+
+
+def _snapshot_existing_user_data(sources: Optional[list[Path]] = None) -> Path:
     """Respalda memoria y cachés existentes antes de limpiar `dist/TidalFastDJ` o `TidalFastDJ_Portable`."""
     import tempfile
 
     staging = Path(tempfile.mkdtemp(prefix="tidalfast_preserve_"))
-    sources = [DIST_APP_DIR, BASE_DIR / "TidalFastDJ_Portable", BASE_DIR]
+    search_sources = sources if sources is not None else [DIST_APP_DIR, BASE_DIR / "TidalFastDJ_Portable", BASE_DIR]
 
-    for fname in (".env", "session.json", "dj_memory.json", "track_cache.json", "user_prefs.json"):
-        candidates = [s / fname for s in sources if (s / fname).is_file()]
-        if candidates:
+    for fname in USER_DATA_FILES:
+        candidates = [s / fname for s in search_sources if (s / fname).is_file()]
+        if not candidates:
+            continue
+        if fname == "dj_memory.db":
+            newest = max(candidates, key=_db_bundle_mtime)
+            _snapshot_sqlite_db(newest, staging / fname)
+        else:
             newest = max(candidates, key=lambda p: p.stat().st_mtime)
             shutil.copy2(newest, staging / fname)
 
     for dname in ("cover_cache", "voice_cache"):
         dst = staging / dname
         dst.mkdir(parents=True, exist_ok=True)
-        for s in sources:
+        for s in search_sources:
             src_d = s / dname
             if src_d.is_dir():
                 for item in src_d.iterdir():
@@ -374,10 +416,19 @@ def _copy_runtime_resources(
         env_example_src = BASE_DIR / ".env.example"
         if env_example_src.is_file():
             shutil.copy2(env_example_src, target_dir / ".env.example")
-        for data_file in (".env", "session.json", "dj_memory.json", "track_cache.json", "user_prefs.json"):
+        for data_file in USER_DATA_FILES:
             src_file = preserved_dir / data_file
             if src_file.is_file():
-                shutil.copy2(src_file, target_dir / data_file)
+                dst_file = target_dir / data_file
+                shutil.copy2(src_file, dst_file)
+                if data_file == "dj_memory.db":
+                    for suf in SQLITE_SIDECAR_SUFFIXES:
+                        sidecar_src = preserved_dir / f"{data_file}{suf}"
+                        sidecar_dst = target_dir / f"{data_file}{suf}"
+                        if sidecar_src.is_file():
+                            shutil.copy2(sidecar_src, sidecar_dst)
+                        elif sidecar_dst.exists():
+                            sidecar_dst.unlink(missing_ok=True)
         for cache_dir_name in ("cover_cache", "voice_cache"):
             src_dir = preserved_dir / cache_dir_name
             dst_dir = target_dir / cache_dir_name
@@ -441,9 +492,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 shutil.copy2(doc_src, portable_dir / doc_name)
 
         if include_secrets:
-            for data_file in (".env", "session.json", "dj_memory.json", "track_cache.json", "user_prefs.json"):
+            for data_file in USER_DATA_FILES:
                 if (portable_dir / data_file).is_file():
                     print(f"Incluida memoria/caché: {portable_dir / data_file}")
+                if data_file == "dj_memory.db":
+                    for suf in SQLITE_SIDECAR_SUFFIXES:
+                        sidecar_path = portable_dir / f"{data_file}{suf}"
+                        if sidecar_path.is_file():
+                            print(f"Incluido sidecar SQLite: {sidecar_path}")
             for cache_dir_name in ("cover_cache", "voice_cache"):
                 dst_dir = portable_dir / cache_dir_name
                 dst_dir.mkdir(parents=True, exist_ok=True)
@@ -456,7 +512,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if include_secrets:
         config_lines = (
             "  - .env y session.json (configuración y sesión TIDAL)\n"
-            "  - dj_memory.json, user_prefs.json, track_cache.json, cover_cache/ y voice_cache/\n"
+            "  - dj_memory.db, dj_memory.json, user_prefs.json, track_cache.json, cover_cache/ y voice_cache/\n"
         )
     else:
         config_lines = (

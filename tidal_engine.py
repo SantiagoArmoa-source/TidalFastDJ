@@ -15,11 +15,13 @@ import json
 import logging
 import random
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -40,7 +42,7 @@ Quality = LazyModule("tidalapi", "Quality")
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRACK_CACHE_FILE: Path = BASE_DIR / "track_cache.json"
-DEFAULT_MEMORY_FILE: Path = BASE_DIR / "dj_memory.json"
+DEFAULT_MEMORY_FILE: Path = BASE_DIR / "dj_memory.db"
 MAX_TRACK_CACHE_ENTRIES: int = 2000
 NAV_CACHE_TTL_SECONDS: float = 180.0
 HOME_CACHE_TTL_SECONDS: float = 30 * 60.0
@@ -948,25 +950,85 @@ class TidalEngine:
             chosen.append(pool.pop(pick)[0])
         return chosen
 
+    @staticmethod
+    def _read_memory_seeds_from_sqlite(db_path: Path) -> Optional[dict[str, Any]]:
+        """Lee semillas desde SQLite `dj_memory.db` en modo solo lectura cerrando la conexión."""
+        try:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+                artist_scores: dict[str, dict[str, Any]] = {}
+                for norm_key, name, score, ts in conn.execute(
+                    "SELECT norm_key, name, score, ts FROM artist_scores"
+                ):
+                    artist_scores[str(norm_key)] = {
+                        "name": str(name),
+                        "score": float(score),
+                        "ts": float(ts),
+                    }
+                buckets: dict[str, list[dict[str, Any]]] = {}
+                for kind in ("completed", "played", "skipped"):
+                    rows = conn.execute(
+                        "SELECT track_id, title, artist, ts FROM track_events "
+                        "WHERE kind = ? ORDER BY ts DESC, id DESC LIMIT 120",
+                        (kind,),
+                    ).fetchall()
+                    rows.reverse()
+                    buckets[kind] = [
+                        {
+                            "id": str(tid),
+                            "title": str(title),
+                            "artist": str(artist),
+                            "ts": float(ts),
+                        }
+                        for tid, title, artist, ts in rows
+                    ]
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            logger.debug("No se pudo leer dj_memory.db para Inicio (%s): %s", db_path, exc)
+            return None
+
+        if not artist_scores and not any(buckets.values()):
+            return None
+        return {
+            "artist_scores": artist_scores,
+            **buckets,
+        }
+
+    @staticmethod
+    def _read_memory_seeds_from_json(json_path: Path) -> Optional[dict[str, Any]]:
+        """Lee semillas desde el archivo legado `dj_memory.json` de forma defensiva."""
+        try:
+            raw_text = json_path.read_text(encoding="utf-8").strip()
+            if not raw_text:
+                return None
+            data = json.loads(raw_text)
+            if not isinstance(data, dict):
+                return None
+            return data
+        except Exception as exc:
+            logger.debug("No se pudo leer dj_memory.json para Inicio (%s): %s", json_path, exc)
+            return None
+
     def _load_dj_memory_seeds(self) -> dict[str, Any]:
-        """Lee `dj_memory.json` de forma defensiva extrayendo semillas ponderadas y exclusiones."""
+        """Lee `dj_memory.db` (con fallback a `dj_memory.json`) extrayendo semillas y exclusiones."""
         empty: dict[str, Any] = {
             "artists": [],
             "tracks": [],
             "recent_track_ids": set(),
             "recent_track_keys": set(),
         }
-        if not self._memory_file.is_file():
-            return empty
-        try:
-            raw_text = self._memory_file.read_text(encoding="utf-8").strip()
-            if not raw_text:
-                return empty
-            data = json.loads(raw_text)
-            if not isinstance(data, dict):
-                return empty
-        except Exception as exc:
-            logger.debug("No se pudo leer dj_memory.json para Inicio (%s): %s", self._memory_file, exc)
+        if self._memory_file.suffix.lower() == ".json":
+            db_path = self._memory_file.with_suffix(".db")
+            json_path = self._memory_file
+        else:
+            db_path = self._memory_file
+            json_path = self._memory_file.with_suffix(".json")
+
+        data: Optional[dict[str, Any]] = None
+        if db_path.is_file():
+            data = self._read_memory_seeds_from_sqlite(db_path)
+        if data is None and json_path.is_file():
+            data = self._read_memory_seeds_from_json(json_path)
+        if data is None:
             return empty
 
         now = time.time()

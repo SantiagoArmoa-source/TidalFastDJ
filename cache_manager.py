@@ -1,7 +1,7 @@
 """Cálculo y limpieza segura de cachés locales de TidalFast DJ (carátulas, pistas y TTS).
 
-Regla de seguridad: nunca se tocan `.env`, `session.json`, `user_prefs.json`, `dj_memory.json`
-ni la carpeta `skins/`. Todas las funciones son síncronas y pensadas para ejecutarse en un
+Regla de seguridad: nunca se tocan `.env`, `session.json`, `user_prefs.json`, `dj_memory.db`
+(ni sus archivos `-wal`/`-shm`), `dj_memory.json` ni la carpeta `skins/`. Todas las funciones son síncronas y pensadas para ejecutarse en un
 hilo de fondo (la UI las invoca mediante un pool).
 """
 
@@ -17,7 +17,15 @@ from config import BASE_DIR
 logger = logging.getLogger(__name__)
 
 PROTECTED_NAMES: frozenset[str] = frozenset(
-    {".env", "session.json", "user_prefs.json", "dj_memory.json"}
+    {
+        ".env",
+        "session.json",
+        "user_prefs.json",
+        "dj_memory.json",
+        "dj_memory.db",
+        "dj_memory.db-wal",
+        "dj_memory.db-shm",
+    }
 )
 PROTECTED_DIR_NAMES: frozenset[str] = frozenset({"skins"})
 

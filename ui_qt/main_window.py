@@ -13,14 +13,12 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QListView,
     QMainWindow,
     QMenu,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
@@ -32,7 +30,6 @@ from PySide6.QtWidgets import (
 
 from config import APP_VERSION
 from i18n import (
-    localize_home_title,
     localize_quality_option,
     set_language as i18n_set_language,
     tr,
@@ -49,10 +46,23 @@ from tidal_engine import (
     TrackMetadata,
 )
 from ui.callbacks import DesktopCallbacks, _clip, _format_mmss
+from ui_qt.browser_views_qt import (
+    AdaptiveCardListView as _AdaptiveCardListView,
+    add_track_section as _add_browser_track_section,
+    build_collection_page,
+    build_detail_page,
+    build_home_and_explore_pages,
+    build_message_page,
+    clear_layout as _clear_layout_impl,
+    make_cards_listview as _make_browser_cards_listview,
+    make_track_table as _make_browser_track_table,
+    render_home_view as _render_home_view_impl,
+    render_search_view as _render_search_view_impl,
+    scale_cover as _scale_cover,
+)
 from ui_qt.cover_cache_qt import QtCoverArtCache
 from ui_qt.dj_console_qt import DJConsoleWidget
 from ui_qt.models import (
-    CardItemDelegate,
     CardListModel,
     SidebarPlaylistDelegate,
     SidebarPlaylistModel,
@@ -132,25 +142,10 @@ _BRIDGE_CONNECTIONS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _scale_cover(pix: QPixmap, size: int) -> QPixmap:
-    return pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-
-
 def _enable_styled_bg(*widgets: QWidget) -> None:
     for w in widgets:
         w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         w.setAutoFillBackground(True)
-
-
-def _make_scroll_page() -> tuple[QScrollArea, QWidget, QVBoxLayout]:
-    scroll = QScrollArea()
-    scroll.setWidgetResizable(True)
-    container = QWidget()
-    lay = QVBoxLayout(container)
-    lay.setContentsMargins(20, 14, 20, 20)
-    lay.setSpacing(12)
-    scroll.setWidget(container)
-    return scroll, container, lay
 
 
 def _make_bridge_emitter(sig_name: str, transform: Optional[Callable[..., tuple[Any, ...]]] = None) -> Callable:
@@ -203,53 +198,6 @@ class _RootFrame(QFrame):
                 p.drawPixmap(target.topLeft(), pix)
             finally:
                 p.end()
-
-
-class _AdaptiveCardListView(QListView):
-    """QListView en IconMode virtualizado que ajusta su alto según el ancho disponible."""
-
-    _CARD_W: int = 152
-    _CARD_H: int = 204
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setViewMode(QListView.ViewMode.IconMode)
-        self.setResizeMode(QListView.ResizeMode.Adjust)
-        self.setMovement(QListView.Movement.Static)
-        self.setFlow(QListView.Flow.LeftToRight)
-        self.setWrapping(True)
-        self.setUniformItemSizes(True)
-        self.setSpacing(6)
-        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setMouseTracking(True)
-        self._max_rows: Optional[int] = None
-
-    def set_max_rows(self, max_rows: Optional[int]) -> None:
-        self._max_rows = max_rows
-        self._sync_height()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._sync_height()
-
-    def _sync_height(self) -> None:
-        m = self.model()
-        count = m.rowCount() if m is not None else 0
-        if count <= 0:
-            if self.height() != 24:
-                self.setFixedHeight(24)
-            return
-        vp_w = max(self._CARD_W, self.viewport().width() if self.viewport().width() > 50 else 860)
-        cols = max(1, vp_w // self._CARD_W)
-        rows = (count + cols - 1) // cols
-        if self._max_rows is not None:
-            rows = min(rows, self._max_rows)
-        target_h = max(206, rows * self._CARD_H + 8)
-        if self.height() != target_h:
-            self.setFixedHeight(target_h)
 
 
 class UIBridge(QObject):
@@ -658,10 +606,7 @@ class TidalFastQtWindow(QMainWindow):
         ws_lay.addWidget(self.stack, 1)
 
         # Páginas 0 & 1: Home / Explore
-        self.home_scroll, self.home_container, self.home_layout = _make_scroll_page()
-        self.stack.addWidget(self.home_scroll)
-        self.explore_scroll, self.explore_container, self.explore_layout = _make_scroll_page()
-        self.stack.addWidget(self.explore_scroll)
+        build_home_and_explore_pages(self)
 
         # Página 2: AI DJ
         self.ai_dj_page = QWidget()
@@ -680,100 +625,10 @@ class TidalFastQtWindow(QMainWindow):
         dj_page_lay.addStretch(1)
         self.stack.addWidget(self.ai_dj_page)
 
-        # Página 3: Collection
-        self.collection_page = QWidget()
-        col_lay = QVBoxLayout(self.collection_page)
-        col_lay.setContentsMargins(20, 14, 20, 14)
-        col_lay.setSpacing(10)
-
-        col_tabs = QHBoxLayout()
-        col_tabs.setSpacing(6)
-        self.collection_tab_buttons: dict[str, QPushButton] = {}
-        self._collection_tab_keys: dict[str, str] = dict(_COLLECTION_TABS)
-        for cid, key in _COLLECTION_TABS:
-            tb_btn = make_button(tr(key), slot=lambda _=False, x=cid: self._switch_collection_tab(x))
-            col_tabs.addWidget(tb_btn)
-            self.collection_tab_buttons[cid] = tb_btn
-        col_tabs.addStretch(1)
-        col_lay.addLayout(col_tabs)
-
-        self.col_title_lbl = QLabel(tr("collection.title"))
-        self.col_title_lbl.setObjectName("SectionTitle")
-        col_lay.addWidget(self.col_title_lbl)
-
-        self.col_inner_stack = QStackedWidget()
-        self.col_cards_model = CardListModel(self.covers, parent=self)
-        self.col_cards_delegate = CardItemDelegate(skin, self)
-        self.col_cards_view = QListView()
-        self.col_cards_view.setViewMode(QListView.ViewMode.IconMode)
-        self.col_cards_view.setResizeMode(QListView.ResizeMode.Adjust)
-        self.col_cards_view.setMovement(QListView.Movement.Static)
-        self.col_cards_view.setWrapping(True)
-        self.col_cards_view.setUniformItemSizes(True)
-        self.col_cards_view.setSpacing(8)
-        self.col_cards_view.setMouseTracking(True)
-        self.col_cards_view.setModel(self.col_cards_model)
-        self.col_cards_view.setItemDelegate(self.col_cards_delegate)
-        self.col_cards_view.clicked.connect(self._on_collection_card_clicked)
-        self.col_inner_stack.addWidget(self.col_cards_view)
-
-        self.col_tracks_model = TrackTableModel(skin, self)
-        self.col_tracks_view = self._make_track_table(self.col_tracks_model)
-        self.col_tracks_view.clicked.connect(
-            lambda idx: self._play_from_table(self.col_tracks_model, idx, tr("collection.favorites_sub"))
-        )
-        self.col_inner_stack.addWidget(self.col_tracks_view)
-        col_lay.addWidget(self.col_inner_stack, 1)
-        self.stack.addWidget(self.collection_page)
-
-        # Página 4: Detail View
-        self.detail_page = QWidget()
-        det_lay = QVBoxLayout(self.detail_page)
-        det_lay.setContentsMargins(20, 14, 20, 14)
-        det_lay.setSpacing(10)
-
-        self.det_hdr = QFrame()
-        self.det_hdr.setObjectName("DetailHeader")
-        dh_lay = QHBoxLayout(self.det_hdr)
-        dh_lay.setContentsMargins(12, 12, 12, 12)
-        dh_lay.setSpacing(12)
-        self.det_cover = QLabel("♪")
-        self.det_cover.setObjectName("CoverFallback")
-        self.det_cover.setFixedSize(96, 96)
-        self.det_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        dh_lay.addWidget(self.det_cover)
-
-        det_meta = QVBoxLayout()
-        det_meta.setSpacing(4)
-        self.det_title_lbl = QLabel(tr("detail.title_default"))
-        self.det_title_lbl.setObjectName("PageTitle")
-        self.det_title_lbl.setWordWrap(True)
-        self.det_sub_lbl = QLabel("")
-        self.det_sub_lbl.setObjectName("MutedLabel")
-        self.det_play_all_btn = make_button(tr("detail.play_all"), slot=self._play_all_detail)
-        self.det_play_all_btn.setProperty("active", "true")
-        det_meta.addWidget(self.det_title_lbl)
-        det_meta.addWidget(self.det_sub_lbl)
-        det_meta.addWidget(self.det_play_all_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        det_meta.addStretch(1)
-        dh_lay.addLayout(det_meta, 1)
-        det_lay.addWidget(self.det_hdr)
-
-        self.det_tracks_model = TrackTableModel(skin, self)
-        self.det_tracks_view = self._make_track_table(self.det_tracks_model)
-        self.det_tracks_view.clicked.connect(lambda idx: self._play_from_table(self.det_tracks_model, idx, self._detail_title))
-        det_lay.addWidget(self.det_tracks_view, 1)
-        self.stack.addWidget(self.detail_page)
-
-        # Página 5: Message / Loading / OAuth
-        self.msg_page = QWidget()
-        msg_lay = QVBoxLayout(self.msg_page)
-        self.msg_label = QLabel(tr("settings.stats_connecting"))
-        self.msg_label.setObjectName("MutedLabel")
-        self.msg_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.msg_label.setWordWrap(True)
-        msg_lay.addWidget(self.msg_label, 1)
-        self.stack.addWidget(self.msg_page)
+        # Páginas 3, 4 y 5: Collection, Detail y Message
+        build_collection_page(self, skin, _COLLECTION_TABS)
+        build_detail_page(self, skin)
+        build_message_page(self)
 
         # Página 6: Configuración integrada
         self.settings_view = SettingsViewWidget(
@@ -905,28 +760,7 @@ class TidalFastQtWindow(QMainWindow):
         return lbl, sld
 
     def _make_track_table(self, model: TrackTableModel) -> QTableView:
-        tv = QTableView()
-        tv.setModel(model)
-        tv.setAlternatingRowColors(True)
-        tv.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        tv.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        tv.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        tv.setShowGrid(False)
-        tv.verticalHeader().setVisible(False)
-        tv.verticalHeader().setDefaultSectionSize(32)
-        hdr = tv.horizontalHeader()
-        for col, mode in (
-            (0, QHeaderView.ResizeMode.Fixed),
-            (1, QHeaderView.ResizeMode.Stretch),
-            (2, QHeaderView.ResizeMode.Stretch),
-            (3, QHeaderView.ResizeMode.Fixed),
-            (4, QHeaderView.ResizeMode.Fixed),
-        ):
-            hdr.setSectionResizeMode(col, mode)
-        tv.setColumnWidth(0, 42)
-        tv.setColumnWidth(3, 54)
-        tv.setColumnWidth(4, 68)
-        return tv
+        return _make_browser_track_table(model)
 
     def _wire_controls(self) -> None:
         dc = self.dj_console
@@ -1273,27 +1107,10 @@ class TidalFastQtWindow(QMainWindow):
         self.cb.on_open_playlist(pl)
 
     def _clear_layout(self, layout: QVBoxLayout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-            elif item.layout() is not None:
-                sub = item.layout()
-                while sub.count():
-                    si = sub.takeAt(0)
-                    if si.widget() is not None:
-                        si.widget().deleteLater()
+        _clear_layout_impl(layout)
 
     def _make_cards_listview(self, kind: str, items: list[Any], *, max_rows: Optional[int] = 1) -> _AdaptiveCardListView:
-        model = CardListModel(self.covers, cover_size=128, parent=self)
-        model.set_items(kind, items)
-        lv = _AdaptiveCardListView(self)
-        lv.setModel(model)
-        lv.setItemDelegate(CardItemDelegate(self.skins.active_skin, self))
-        lv.set_max_rows(max_rows)
-        lv.clicked.connect(lambda idx, m=model: self._on_card_clicked(m, idx))
-        return lv
+        return _make_browser_cards_listview(self, kind, items, max_rows=max_rows)
 
     def _on_card_clicked(self, model: CardListModel, index: QModelIndex) -> None:
         item = model.item_at(index.row())
@@ -1321,77 +1138,13 @@ class TidalFastQtWindow(QMainWindow):
         limit: int,
         max_h: int,
     ) -> None:
-        sliced = tracks[:limit]
-        t_model = TrackTableModel(self.skins.active_skin, container)
-        t_model.set_tracks(sliced)
-        tv = self._make_track_table(t_model)
-        tv.setFixedHeight(min(max_h, max(120, len(sliced) * 32 + 30)))
-        tv.clicked.connect(lambda idx, m=t_model, st=source_title: self._play_from_table(m, idx, st))
-        layout.addWidget(tv)
+        _add_browser_track_section(self, layout, container, tracks, source_title, limit=limit, max_h=max_h)
 
     def _render_home_view(self) -> None:
-        self._clear_layout(self.home_layout)
-        top_row = QHBoxLayout()
-        lbl_top = QLabel(tr("home.title"))
-        lbl_top.setObjectName("PageTitle")
-        btn_refresh = make_button(tr("home.refresh"))
-        btn_refresh.clicked.connect(lambda _=False, b=btn_refresh: self._on_refresh_home_clicked(b))
-        btn_dj = make_button(tr("home.open_ai_dj"), obj_name="AccentButton", slot=lambda: self._on_nav_click("ai_dj"))
-        top_row.addWidget(lbl_top)
-        top_row.addStretch(1)
-        top_row.addWidget(btn_refresh)
-        top_row.addWidget(btn_dj)
-        self.home_layout.addLayout(top_row)
-
-        if not self._home_sections:
-            empty = QLabel(tr("home.empty"))
-            empty.setObjectName("MutedLabel")
-            self.home_layout.addWidget(empty)
-            self.home_layout.addStretch(1)
-            return
-
-        for section in self._home_sections:
-            sec_title = localize_home_title(section.title)
-            hdr = QLabel(sec_title)
-            hdr.setObjectName("SectionTitle")
-            self.home_layout.addWidget(hdr)
-            if section.kind == "tracks":
-                self._add_track_section(self.home_layout, self.home_container, section.items, sec_title, limit=12, max_h=320)
-            else:
-                self.home_layout.addWidget(self._make_cards_listview(section.kind, section.items, max_rows=2))
-        self.home_layout.addStretch(1)
+        _render_home_view_impl(self)
 
     def _render_search_view(self, query: str, result: SearchCatalogResult) -> None:
-        self._clear_layout(self.explore_layout)
-        hdr = QLabel(tr("explore.results_for", query=query))
-        hdr.setObjectName("PageTitle")
-        self.explore_layout.addWidget(hdr)
-
-        def _add_hdr(key: str) -> None:
-            lbl = QLabel(tr(key))
-            lbl.setObjectName("AccentLabel")
-            self.explore_layout.addWidget(lbl)
-
-        if result.tracks:
-            _add_hdr("explore.tracks")
-            self._add_track_section(
-                self.explore_layout, self.explore_container, result.tracks, tr("explore.search_source", query=query), limit=15, max_h=340
-            )
-        if result.albums:
-            _add_hdr("explore.albums")
-            self.explore_layout.addWidget(self._make_cards_listview("albums", result.albums, max_rows=2))
-        if result.playlists:
-            _add_hdr("explore.playlists")
-            self.explore_layout.addWidget(self._make_cards_listview("playlists", result.playlists, max_rows=2))
-        if result.artists:
-            _add_hdr("explore.artists")
-            ar_row = QHBoxLayout()
-            ar_row.setSpacing(6)
-            for ar in result.artists[:8]:
-                ar_row.addWidget(make_button(f"👤 {_clip(ar.name, 18)}", slot=lambda _=False, x=ar: self._open_artist(x)))
-            ar_row.addStretch(1)
-            self.explore_layout.addLayout(ar_row)
-        self.explore_layout.addStretch(1)
+        _render_search_view_impl(self, query, result)
 
     def _on_refresh_home_clicked(self, btn: QPushButton) -> None:
         btn.setEnabled(False)

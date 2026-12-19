@@ -93,6 +93,9 @@ _PROTECTED_FILES = (
     "session.json",
     "user_prefs.json",
     "dj_memory.json",
+    "dj_memory.db",
+    "dj_memory.db-wal",
+    "dj_memory.db-shm",
     "skins/winamp_classic.json",
 )
 

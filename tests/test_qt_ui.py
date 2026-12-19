@@ -418,6 +418,9 @@ class QtUIV2Tests(unittest.TestCase):
                 root / "session.json",
                 root / "user_prefs.json",
                 root / "dj_memory.json",
+                root / "dj_memory.db",
+                root / "dj_memory.db-wal",
+                root / "dj_memory.db-shm",
                 root / "skins" / "winamp_classic.json",
             ]
             for pf in protected_files:
@@ -1383,6 +1386,62 @@ class QtUIV2Tests(unittest.TestCase):
         finally:
             stage._timer.stop()
             stage.close()
+
+    def test_modular_browser_views_and_settings_tabs_retranslate_cleanly(self) -> None:
+        import ui_qt.browser_views_qt as browser_views_qt
+        import ui_qt.settings_tabs as settings_tabs
+        from tidal_engine import AlbumSummary, ArtistSummary, PlaylistSummary, SearchCatalogResult
+        from ui_qt.main_window import TidalFastQtWindow
+        from ui_qt.settings_view_qt import SETTINGS_SECTIONS, _blocked_signals
+
+        # Verificar que los módulos extraídos exponen los constructores esperados y _blocked_signals sigue exportado
+        self.assertTrue(callable(browser_views_qt.render_home_view))
+        self.assertTrue(callable(browser_views_qt.render_search_view))
+        self.assertTrue(callable(settings_tabs.build_account_section))
+        self.assertTrue(callable(settings_tabs.build_voices_section))
+        self.assertIs(_blocked_signals, settings_tabs.blocked_signals)
+
+        win = TidalFastQtWindow(skin_manager=SkinManager(), callbacks=_make_noop_callbacks(), enable_tray=False)
+        try:
+            win.show()
+            sv = win.settings_view
+            self.assertEqual(len(sv.section_buttons), len(SETTINGS_SECTIONS))
+            for attr in ("cmb_gemini_model", "cmb_quality", "skin_cards_grid", "btn_cache_clear_all", "lst_edge_voices"):
+                self.assertTrue(hasattr(sv, attr), f"Falta atributo en SettingsViewWidget: {attr}")
+
+            # Renderizar Home, Search, Collection y Detail
+            trk = TrackMetadata(
+                track_id=1,
+                title="Track One",
+                artist="Artist One",
+                album="Album One",
+                duration=180,
+                cover_url=None,
+            )
+            alb = AlbumSummary(album_id=10, title="Alb Ten", artist="Artist One", num_tracks=8, year=2024)
+            pl = PlaylistSummary(playlist_id="pl-1", title="PL One", creator="User", num_tracks=5)
+            ar = ArtistSummary(artist_id=20, name="Artist One")
+
+            win._on_home_sections([HomeSection(title="Para vos", kind="tracks", items=[trk])])
+            win._on_show_search_results(
+                "jazz",
+                SearchCatalogResult(tracks=[trk], albums=[alb], playlists=[pl], artists=[ar]),
+            )
+            win._on_show_cards_collection("Mis Álbumes", "albums", [alb])
+            win._on_show_track_collection("Detalle", "Subtítulo", [trk], None, "detail")
+
+            # Retraducción en vivo entre español e inglés
+            win.set_language("en", notify=False)
+            self._app.processEvents()
+            self.assertEqual(win.det_play_all_btn.text(), i18n.tr("detail.play_all"))
+            self.assertEqual(win.settings_view.lbl_page_title.text(), i18n.tr("settings.title"))
+
+            win.set_language("es", notify=False)
+            self._app.processEvents()
+            self.assertEqual(win.det_play_all_btn.text(), i18n.tr("detail.play_all"))
+            self.assertEqual(win.settings_view.lbl_page_title.text(), i18n.tr("settings.title"))
+        finally:
+            win.close()
 
 
 def i18n_qt_horiz():

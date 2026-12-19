@@ -161,6 +161,49 @@ class UIAndPackagingTests(unittest.TestCase):
             self.assertTrue((ROOT / doc).is_file(), f"Falta documento portable requerido: {doc}")
         self.assertTrue((ROOT / ".env.example").is_file())
 
+    def test_snapshot_and_copy_runtime_resources_handles_sqlite_db_and_clean_build(self) -> None:
+        import shutil
+        import sqlite3
+        import tempfile
+        from contextlib import closing
+        from dj_memory import DJMemory
+
+        self.assertIn("dj_memory.db", build_exe.USER_DATA_FILES)
+        self.assertIn("dj_memory.json", build_exe.USER_DATA_FILES)
+        self.assertEqual(build_exe.get_extra_root_files(False), (".env.example",))
+
+        with tempfile.TemporaryDirectory(prefix="tf_build_db_") as tmp:
+            tmp_dir = Path(tmp)
+            src_dir = tmp_dir / "src"
+            src_dir.mkdir()
+            db_path = src_dir / "dj_memory.db"
+            ico_path = ROOT / "assets" / "tidalfast.ico"
+
+            with DJMemory(path=db_path) as mem:
+                mem.record_track_played("777", "Packaged Track", "Packaged Artist")
+                # Snapshotting while the WAL DB is open verifies consistent backup without corrupting data
+                staging = build_exe._snapshot_existing_user_data(sources=[src_dir])
+                self.addCleanup(lambda p=staging: shutil.rmtree(p, ignore_errors=True))
+
+            staged_db = staging / "dj_memory.db"
+            self.assertTrue(staged_db.is_file())
+            with closing(sqlite3.connect(f"{staged_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+                rows = conn.execute("SELECT track_id, title, artist FROM track_events").fetchall()
+            self.assertIn(("777", "Packaged Track", "Packaged Artist"), rows)
+
+            # Con preserved_dir se copia dj_memory.db; en build limpio NO se incluye
+            target_secrets = tmp_dir / "dist_secrets"
+            target_secrets.mkdir()
+            build_exe._copy_runtime_resources(target_secrets, ico_path, staging)
+            self.assertTrue((target_secrets / "dj_memory.db").is_file())
+
+            target_clean = tmp_dir / "dist_clean"
+            target_clean.mkdir()
+            build_exe._copy_runtime_resources(target_clean, ico_path, None)
+            self.assertFalse((target_clean / "dj_memory.db").exists())
+            self.assertFalse((target_clean / "dj_memory.json").exists())
+            self.assertTrue((target_clean / ".env.example").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -719,6 +719,93 @@ class PersonalizedHomeTests(unittest.TestCase):
                 sections = eng.get_home_sections()
                 self.assertTrue(any(s.kind == "albums" and len(s.items) == 2 for s in sections))
 
+    def test_load_dj_memory_seeds_reads_sqlite_wal_and_falls_back_to_json(self) -> None:
+        import json
+        import tempfile
+        import time
+        from dj_memory import DJMemory
+
+        with tempfile.TemporaryDirectory(prefix="tf_seeds_db_") as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "dj_memory.db"
+            json_path = tmp_dir / "dj_memory.json"
+            now = time.time()
+
+            # 1) SQLite con datos reales (modo WAL)
+            with DJMemory(path=db_path) as mem:
+                mem.record_track_played("101", "Seed One", "Alpha Artist")
+                mem.record_track_completed("102", "Seed Two", "Beta Artist")
+                mem.record_early_skip("999", "Skip Track", "Gamma Artist")
+
+            eng_db = TidalEngine(session_file=tmp_dir / "session.json", memory_file=db_path)
+            seeds = eng_db._load_dj_memory_seeds()
+            artist_names = {name for name, _ in seeds["artists"]}
+            self.assertIn("Alpha Artist", artist_names)
+            self.assertIn("Beta Artist", artist_names)
+            self.assertIn(101, seeds["recent_track_ids"])
+            self.assertIn(102, seeds["recent_track_ids"])
+            self.assertIn(999, seeds["recent_track_ids"])
+            track_ids = {t["id"] for t in seeds["tracks"]}
+            self.assertIn("101", track_ids)
+            self.assertIn("102", track_ids)
+            self.assertNotIn("999", track_ids)
+
+            # 2) Fallback limpio a dj_memory.json cuando dj_memory.db existe pero está vacío
+            empty_dir = tmp_dir / "empty_db_fallback"
+            empty_dir.mkdir()
+            empty_db = empty_dir / "dj_memory.db"
+            empty_json = empty_dir / "dj_memory.json"
+            with DJMemory(path=empty_db) as empty_mem:
+                empty_mem.save()
+            empty_json.write_text(
+                json.dumps(
+                    {
+                        "played": [{"id": "301", "title": "Legacy Song", "artist": "Legacy Artist", "ts": now}],
+                        "completed": [],
+                        "skipped": [{"id": "302", "title": "Legacy Skip", "artist": "Skip Legacy", "ts": now}],
+                        "artist_scores": {"legacy artist": {"name": "Legacy Artist", "score": 5.0, "ts": now}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            eng_fb = TidalEngine(session_file=empty_dir / "session.json", memory_file=empty_db)
+            fb_seeds = eng_fb._load_dj_memory_seeds()
+            self.assertIn("Legacy Artist", {name for name, _ in fb_seeds["artists"]})
+            self.assertIn(301, fb_seeds["recent_track_ids"])
+            self.assertIn(302, fb_seeds["recent_track_ids"])
+
+            # 3) Fallback cuando no existe dj_memory.db y se pasa ruta .db (lee hermano .json)
+            json_only_dir = tmp_dir / "json_only"
+            json_only_dir.mkdir()
+            (json_only_dir / "dj_memory.json").write_text(
+                json.dumps(
+                    {
+                        "played": [{"id": "401", "title": "Only Json", "artist": "Json Artist", "ts": now}],
+                        "artist_scores": {"json artist": {"name": "Json Artist", "score": 4.0, "ts": now}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            eng_json = TidalEngine(
+                session_file=json_only_dir / "session.json",
+                memory_file=json_only_dir / "dj_memory.db",
+            )
+            j_seeds = eng_json._load_dj_memory_seeds()
+            self.assertIn("Json Artist", {name for name, _ in j_seeds["artists"]})
+            self.assertIn(401, j_seeds["recent_track_ids"])
+
+            # 4) Ruta con espacios funciona con URI file:///... ?mode=ro
+            spaced_dir = tmp_dir / "dir with spaces"
+            spaced_dir.mkdir()
+            spaced_db = spaced_dir / "dj_memory.db"
+            with DJMemory(path=spaced_db) as smem:
+                smem.record_track_played("501", "Space Track", "Space Artist")
+            eng_sp = TidalEngine(session_file=spaced_dir / "session.json", memory_file=spaced_db)
+            sp_seeds = eng_sp._load_dj_memory_seeds()
+            self.assertIn("Space Artist", {name for name, _ in sp_seeds["artists"]})
+            self.assertIn(501, sp_seeds["recent_track_ids"])
+            self.assertFalse(json_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
