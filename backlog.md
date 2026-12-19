@@ -3,11 +3,11 @@
 Ideas y mejoras futuras fuera del alcance de v1.0.0:
 
 - **Modularización adicional de UI:**
-  - Extraer la consola 3-Deck del DJ a `ui/dj_console.py`.
-  - Extraer vistas de navegación (`Inicio`, `Colección`, `Búsqueda`, `Detalle`) a `ui/views.py`.
+  - `ui_qt/dj_console_qt.py` ya está extraído (consola 3-Deck del DJ).
+  - Phase 0B: dividir `ui_qt/main_window.py` y `ui_qt/settings_view_qt.py` en vistas/paneles más pequeños.
 - **Integraciones opcionales:**
   - Sincronizar el botón `♥` con los favoritos reales de TIDAL (opcional desde `CFG`).
   - Soporte de teclas multimedia globales en Windows (`MediaPlayPause`, `MediaNextTrack`, `MediaPrevTrack`).
-  - Exportar/importar historial y estadísticas de `dj_memory.json`.
+  - Exportar/importar historial y estadísticas de `dj_memory` (`export_json`/`import_json` agregados en Phase 0A sobre SQLite WAL).
 - **Calidad y tooling:**
-  - Agregar configuración `pyproject.toml` con `ruff` y `mypy`/`pyright` en CI.
+  - Configuración `pyproject.toml` (`ruff` y `mypy`) agregada en Phase 0A; integrar ejecución en CI.

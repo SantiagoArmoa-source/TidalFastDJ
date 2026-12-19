@@ -574,8 +574,7 @@ class QtUIV2Tests(unittest.TestCase):
         i18n.set_language("es")
         saved_creds: list[tuple[str, str]] = []
 
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             brain = dj_brain.DJBrain(mem, api_key="initial-key", primary_model="gemini-3.5-flash-lite")
 
             cb = _make_noop_callbacks()
@@ -1288,8 +1287,7 @@ class QtUIV2Tests(unittest.TestCase):
 
             # Cambio a inglés actualiza Auto (recommended), Test, y TIDAL Connected en vivo
             # conservando itemData == "auto" sin disparar fallbacks espurios
-            with tempfile.TemporaryDirectory() as tmp:
-                mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+            with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
                 brain = dj_brain.DJBrain(mem, api_key="fake-key", primary_model="auto")
                 cb.on_credentials_saved = lambda _k, m: brain.set_primary_model(m)
 
@@ -1328,6 +1326,63 @@ class QtUIV2Tests(unittest.TestCase):
         finally:
             i18n.set_language("es")
             win.close()
+
+    def test_stage_visualizer_timer_throttling_and_dt_scaling(self) -> None:
+        from unittest.mock import patch
+
+        from skin_manager import SkinManager
+        from ui_qt.widgets_qt import StageVisualizerWidget
+
+        skin = SkinManager().active_skin
+        stage = StageVisualizerWidget(skin)
+        try:
+            stage.set_playback(dj_state="playing", is_paused=False, position=12.0)
+            stage.show()
+            self._app.processEvents()
+
+            self.assertTrue(stage._timer.isActive())
+            self.assertEqual(stage._timer.interval(), 16)
+
+            stage.set_window_active(False)
+            self.assertTrue(stage._timer.isActive())
+            self.assertEqual(stage._timer.interval(), 33)
+
+            stage.set_window_active(True)
+            self.assertEqual(stage._timer.interval(), 16)
+
+            # Oculto / minimizado detiene el timer
+            stage.set_window_visible(False)
+            self.assertFalse(stage._timer.isActive())
+
+            # Reanudar reinicia _last_tick_mono para evitar salto clamp de 0.1 s
+            with patch("ui_qt.widgets_qt.time.monotonic", return_value=100.0):
+                stage.set_window_visible(True)
+            self.assertTrue(stage._timer.isActive())
+            self.assertEqual(stage._last_tick_mono, 100.0)
+
+            # dt se limita a 0.1 s normalizado a 1/60 s -> step = 6.0 -> phase += 0.84
+            stage._phase = 0.0
+            with patch("ui_qt.widgets_qt.time.monotonic", return_value=105.0):
+                stage._tick()
+            self.assertAlmostEqual(stage._phase, 0.14 * 0.1 * 60.0, places=5)
+
+            # A 30 FPS (dt = 1/30 s) step = 2.0 -> phase += 0.28
+            stage._phase = 0.0
+            stage._last_tick_mono = 105.0
+            with patch("ui_qt.widgets_qt.time.monotonic", return_value=105.0 + (1.0 / 30.0)):
+                stage._tick()
+            self.assertAlmostEqual(stage._phase, 0.14 * 2.0, places=5)
+
+            # Fuentes cacheadas se actualizan en set_scale y se reutilizan sin recrearse
+            old_icon_font = stage._font_icon
+            old_time_font = stage._font_time
+            stage.set_scale(1.5)
+            self.assertIsNot(stage._font_icon, old_icon_font)
+            self.assertIsNot(stage._font_time, old_time_font)
+            self.assertGreater(stage._font_time.pointSize(), old_time_font.pointSize())
+        finally:
+            stage._timer.stop()
+            stage.close()
 
 
 def i18n_qt_horiz():

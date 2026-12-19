@@ -130,8 +130,7 @@ class AudioAndSessionTests(unittest.TestCase):
                     eng.close()
 
     def test_dj_session_races_eof_and_voice_propagation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             tidal = MagicMock()
             audio = MagicMock()
             audio.is_playing = True
@@ -272,8 +271,7 @@ class AudioAndSessionTests(unittest.TestCase):
                 sess2.shutdown()
 
     def test_block_transition_abort_manual_seed_isolation_and_profile_ttl(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             tidal = MagicMock()
             audio = MagicMock()
             audio.is_playing = True

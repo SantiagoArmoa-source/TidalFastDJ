@@ -1,7 +1,9 @@
 """Memoria y aprendizaje a largo plazo del DJ AI (TidalFast DJ).
 
 Características:
-- Persistencia atómica en JSON (`dj_memory.json` vía archivo `.tmp` + `os.replace`).
+- Persistencia portable en SQLite (`dj_memory.db`, modo `WAL` con transacciones explícitas).
+- Migración automática de una sola vez desde `dj_memory.json` (sin borrar el archivo legado).
+- Exportación/importación JSON versionada (`export_json` / `import_json`) compatible con Room/Android.
 - Historiales rodantes acotados:
   played (2000), skipped (500), completed (500), rejected_vibes (60),
   recent_vibes (36), recent_pillars (20).
@@ -17,11 +19,13 @@ Características:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
 import random
 import re
+import sqlite3
 import threading
 import time
 from datetime import datetime
@@ -32,7 +36,84 @@ from config import BASE_DIR, atomic_write_text
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MEMORY_FILE: Path = BASE_DIR / "dj_memory.json"
+DEFAULT_MEMORY_FILE: Path = BASE_DIR / "dj_memory.db"
+
+METADATA_KEYS: tuple[str, ...] = (
+    "version",
+    "xp",
+    "sets_started",
+    "likes_count",
+    "dislikes_count",
+    "completed_count",
+)
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS metadata (
+    key TEXT PRIMARY KEY,
+    value_int INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS track_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('played', 'skipped', 'completed')),
+    track_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_track_events_kind_ts ON track_events(kind, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_track_events_kind_track ON track_events(kind, track_id);
+
+CREATE TABLE IF NOT EXISTS rejected_vibes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vibe TEXT NOT NULL,
+    pillar TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rejected_vibes_ts ON rejected_vibes(ts DESC);
+
+CREATE TABLE IF NOT EXISTS recent_vibes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vibe TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    pillar TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recent_vibes_ts ON recent_vibes(ts DESC);
+
+CREATE TABLE IF NOT EXISTS recent_pillars (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pillar TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artist_scores (
+    norm_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    score REAL NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_artist_scores_ts ON artist_scores(ts DESC);
+
+CREATE TABLE IF NOT EXISTS vibe_scores (
+    norm_key TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    score REAL NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vibe_scores_ts ON vibe_scores(ts DESC);
+
+CREATE TABLE IF NOT EXISTS slot_scores (
+    kind TEXT NOT NULL CHECK (kind IN ('pillar', 'vibe')),
+    slot TEXT NOT NULL,
+    norm_key TEXT NOT NULL,
+    score REAL NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (kind, slot, norm_key)
+);
+CREATE INDEX IF NOT EXISTS idx_slot_scores_kind_slot_ts ON slot_scores(kind, slot, ts DESC);
+"""
 
 # Límites rodantes
 MAX_PLAYED = 2000
@@ -165,11 +246,38 @@ class DJMemory:
     """Almacén persistente thread-safe de memoria musical, afinidades y progresión XP."""
 
     def __init__(self, path: Optional[Path] = None) -> None:
-        self.path: Path = Path(path) if path else DEFAULT_MEMORY_FILE
+        raw_path = Path(path) if path else DEFAULT_MEMORY_FILE
+        if raw_path.suffix.lower() == ".json":
+            self._legacy_json_path: Path = raw_path
+            self.db_path: Path = raw_path.with_suffix(".db")
+        else:
+            self.db_path = raw_path
+            self._legacy_json_path = raw_path.with_suffix(".json")
+        self.path: Path = self.db_path
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
+        self._closed: bool = False
+        self._conn: Optional[sqlite3.Connection] = None
         self._data: dict[str, Any] = self._empty_state()
-        self._load()
+        self._init_and_load()
+
+    def __enter__(self) -> DJMemory:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Cierra la conexión SQLite esperando cualquier escritura en curso."""
+        with self._io_lock:
+            self._closed = True
+            conn = self._conn
+            self._conn = None
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error as exc:
+                    logger.warning("Error cerrando %s: %s", self.db_path, exc)
 
     @staticmethod
     def _empty_state() -> dict[str, Any]:
@@ -363,33 +471,297 @@ class DJMemory:
 
         return base, dropped
 
-    def _load(self) -> None:
-        if not self.path.is_file():
-            return
+    def _open_connection(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.executescript(_SCHEMA_SQL)
+        return conn
+
+    def _write_state_tx(self, conn: sqlite3.Connection, state: dict[str, Any]) -> None:
+        # Phase 0A: sincronización transaccional completa desde _data para diff mínimo y
+        # compatibilidad con tests existentes (en Phase 1 se puede pasar a inserts incrementales
+        # si el churn de AUTOINCREMENT llegara a importar).
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
+            conn.execute("DELETE FROM metadata")
+            conn.executemany(
+                "INSERT INTO metadata (key, value_int) VALUES (?, ?)",
+                [(k, int(state.get(k, 1 if k == "version" else 0))) for k in METADATA_KEYS],
+            )
+
+            conn.execute("DELETE FROM track_events")
+            track_rows: list[tuple[str, str, str, str, float]] = []
+            for kind, max_len in (
+                ("played", MAX_PLAYED),
+                ("skipped", MAX_SKIPPED),
+                ("completed", MAX_COMPLETED),
+            ):
+                for item in state.get(kind, [])[-max_len:]:
+                    track_rows.append(
+                        (
+                            kind,
+                            str(item["id"]),
+                            str(item["title"]),
+                            str(item["artist"]),
+                            float(item["ts"]),
+                        )
+                    )
+            if track_rows:
+                conn.executemany(
+                    "INSERT INTO track_events (kind, track_id, title, artist, ts) VALUES (?, ?, ?, ?, ?)",
+                    track_rows,
+                )
+
+            conn.execute("DELETE FROM rejected_vibes")
+            rej_rows = [
+                (str(item["vibe"]), str(item.get("pillar", "")), str(item.get("slot", "")), float(item["ts"]))
+                for item in state.get("rejected_vibes", [])[-MAX_REJECTED_VIBES:]
+            ]
+            if rej_rows:
+                conn.executemany(
+                    "INSERT INTO rejected_vibes (vibe, pillar, slot, ts) VALUES (?, ?, ?, ?)",
+                    rej_rows,
+                )
+
+            conn.execute("DELETE FROM recent_vibes")
+            rv_rows = [
+                (
+                    str(item["vibe"]),
+                    str(item.get("tag", "")),
+                    str(item.get("pillar", "")),
+                    str(item.get("slot", "")),
+                    float(item["ts"]),
+                )
+                for item in state.get("recent_vibes", [])[-MAX_RECENT_VIBES:]
+            ]
+            if rv_rows:
+                conn.executemany(
+                    "INSERT INTO recent_vibes (vibe, tag, pillar, slot, ts) VALUES (?, ?, ?, ?, ?)",
+                    rv_rows,
+                )
+
+            conn.execute("DELETE FROM recent_pillars")
+            rp_rows = [(str(p),) for p in state.get("recent_pillars", [])[-MAX_RECENT_PILLARS:]]
+            if rp_rows:
+                conn.executemany("INSERT INTO recent_pillars (pillar) VALUES (?)", rp_rows)
+
+            conn.execute("DELETE FROM artist_scores")
+            art_rows = [
+                (str(k), str(v["name"]), float(v["score"]), float(v["ts"]))
+                for k, v in state.get("artist_scores", {}).items()
+            ]
+            if art_rows:
+                conn.executemany(
+                    "INSERT INTO artist_scores (norm_key, name, score, ts) VALUES (?, ?, ?, ?)",
+                    art_rows,
+                )
+
+            conn.execute("DELETE FROM vibe_scores")
+            vibe_rows = [
+                (str(k), str(v["label"]), float(v["score"]), float(v["ts"]))
+                for k, v in state.get("vibe_scores", {}).items()
+            ]
+            if vibe_rows:
+                conn.executemany(
+                    "INSERT INTO vibe_scores (norm_key, label, score, ts) VALUES (?, ?, ?, ?)",
+                    vibe_rows,
+                )
+
+            conn.execute("DELETE FROM slot_scores")
+            slot_rows: list[tuple[str, str, str, float, float]] = []
+            for bucket_key, kind in (("slot_pillars", "pillar"), ("slot_vibes", "vibe")):
+                raw_slots = state.get(bucket_key, {})
+                for slot_name, sub in raw_slots.items():
+                    for k, v in sub.items():
+                        slot_rows.append((kind, str(slot_name), str(k), float(v["score"]), float(v["ts"])))
+            if slot_rows:
+                conn.executemany(
+                    "INSERT INTO slot_scores (kind, slot, norm_key, score, ts) VALUES (?, ?, ?, ?, ?)",
+                    slot_rows,
+                )
+
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+
+    def _read_state_from_db(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        state = self._empty_state()
+
+        for key, value_int in conn.execute("SELECT key, value_int FROM metadata"):
+            if key in METADATA_KEYS:
+                min_val = 1 if key == "version" else 0
+                state[key] = max(min_val, int(value_int))
+
+        for kind, max_len in (
+            ("played", MAX_PLAYED),
+            ("skipped", MAX_SKIPPED),
+            ("completed", MAX_COMPLETED),
+        ):
+            rows = conn.execute(
+                "SELECT track_id, title, artist, ts FROM track_events WHERE kind = ? ORDER BY ts ASC, id ASC",
+                (kind,),
+            ).fetchall()
+            state[kind] = [
+                {"id": str(tid), "title": str(title), "artist": str(artist), "ts": float(ts)}
+                for tid, title, artist, ts in rows[-max_len:]
+            ]
+
+        rej_rows = conn.execute(
+            "SELECT vibe, pillar, slot, ts FROM rejected_vibes ORDER BY ts ASC, id ASC"
+        ).fetchall()
+        state["rejected_vibes"] = [
+            {"vibe": str(vibe), "pillar": str(pillar), "slot": str(slot), "ts": float(ts)}
+            for vibe, pillar, slot, ts in rej_rows[-MAX_REJECTED_VIBES:]
+        ]
+
+        rv_rows = conn.execute(
+            "SELECT vibe, tag, pillar, slot, ts FROM recent_vibes ORDER BY ts ASC, id ASC"
+        ).fetchall()
+        state["recent_vibes"] = [
+            {
+                "vibe": str(vibe),
+                "tag": str(tag),
+                "pillar": str(pillar),
+                "slot": str(slot),
+                "ts": float(ts),
+            }
+            for vibe, tag, pillar, slot, ts in rv_rows[-MAX_RECENT_VIBES:]
+        ]
+
+        rp_rows = conn.execute("SELECT pillar FROM recent_pillars ORDER BY id ASC").fetchall()
+        state["recent_pillars"] = [str(p) for (p,) in rp_rows[-MAX_RECENT_PILLARS:]]
+
+        for norm_key, name, score, ts in conn.execute(
+            "SELECT norm_key, name, score, ts FROM artist_scores"
+        ):
+            state["artist_scores"][str(norm_key)] = {
+                "name": str(name),
+                "score": float(score),
+                "ts": float(ts),
+            }
+
+        for norm_key, label, score, ts in conn.execute(
+            "SELECT norm_key, label, score, ts FROM vibe_scores"
+        ):
+            state["vibe_scores"][str(norm_key)] = {
+                "label": str(label),
+                "score": float(score),
+                "ts": float(ts),
+            }
+
+        for kind, slot, norm_key, score, ts in conn.execute(
+            "SELECT kind, slot, norm_key, score, ts FROM slot_scores"
+        ):
+            bucket_key = "slot_pillars" if kind == "pillar" else "slot_vibes"
+            state[bucket_key].setdefault(str(slot), {})[str(norm_key)] = {
+                "score": float(score),
+                "ts": float(ts),
+            }
+
+        return state
+
+    def _init_and_load(self) -> None:
+        # Comprobar existencia ANTES de sqlite3.connect(), que crea el archivo vacío.
+        db_existed = self.db_path.is_file() and self.db_path.stat().st_size > 0
+        with self._io_lock:
+            try:
+                conn = self._open_connection()
+                self._conn = conn
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("No se pudo abrir %s (%s); iniciando memoria en RAM.", self.db_path, exc)
+                return
+
+            if db_existed:
+                try:
+                    loaded = self._read_state_from_db(conn)
+                    with self._lock:
+                        self._data = loaded
+                except sqlite3.Error as exc:
+                    logger.warning("No se pudo leer %s (%s); iniciando memoria limpia.", self.db_path, exc)
+                return
+
+            # Migración única JSON -> SQLite dejando el JSON original intacto como respaldo.
+            if not self._legacy_json_path.is_file():
+                return
+            try:
+                raw = json.loads(self._legacy_json_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    logger.warning(
+                        "JSON legado inválido en %s (raíz no es objeto); iniciando memoria limpia.",
+                        self._legacy_json_path,
+                    )
+                    return
                 sanitized, dropped = self._sanitize_loaded_state(raw)
                 if dropped > 0:
                     logger.warning(
-                        "Descartadas %d entradas malformadas al cargar %s.",
+                        "Descartadas %d entradas malformadas al migrar %s.",
                         dropped,
-                        self.path,
+                        self._legacy_json_path,
                     )
+                self._write_state_tx(conn, sanitized)
                 with self._lock:
                     self._data = sanitized
-        except Exception as exc:
-            logger.warning("No se pudo cargar %s (%s); iniciando memoria limpia.", self.path, exc)
+            except Exception as exc:
+                logger.warning(
+                    "No se pudo migrar %s a %s (%s); iniciando memoria limpia.",
+                    self._legacy_json_path,
+                    self.db_path,
+                    exc,
+                )
 
     def save(self) -> None:
-        """Persiste el estado en disco de forma atómica sin retener `_lock` durante la E/S."""
+        """Persiste el estado en SQLite de forma transaccional sin retener `_lock` durante la E/S."""
         with self._io_lock:
+            if self._closed or self._conn is None:
+                return
             with self._lock:
-                payload = json.dumps(self._data, ensure_ascii=False, indent=2)
+                snapshot = copy.deepcopy(self._data)
             try:
-                atomic_write_text(self.path, payload)
-            except OSError as exc:
-                logger.warning("No se pudo guardar %s: %s", self.path, exc)
+                self._write_state_tx(self._conn, snapshot)
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("No se pudo guardar %s: %s", self.db_path, exc)
+
+    def export_json(self, target_path: Path | str) -> Path:
+        """Exporta el estado completo a un JSON versionado (v1) de forma atómica."""
+        target = Path(target_path)
+        with self._lock:
+            snapshot = copy.deepcopy(self._data)
+        snapshot["version"] = 1
+        payload = json.dumps(snapshot, ensure_ascii=False, indent=2)
+        atomic_write_text(target, payload)
+        return target
+
+    def import_json(self, source_path: Path | str) -> int:
+        """Importa y valida un JSON versionado en una sola transacción sin borrar datos ante errores.
+
+        Devuelve la cantidad de entradas malformadas descartadas durante la sanitización.
+        """
+        src = Path(source_path)
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("El archivo JSON de memoria debe contener un objeto en la raíz.")
+        sanitized, dropped = self._sanitize_loaded_state(raw)
+        if dropped > 0:
+            logger.warning("Descartadas %d entradas malformadas al importar %s.", dropped, src)
+        with self._io_lock:
+            if self._closed or self._conn is None:
+                logger.warning("Ignorando import_json en DJMemory cerrado (%s).", self.db_path)
+                return dropped
+            self._write_state_tx(self._conn, sanitized)
+            with self._lock:
+                self._data = sanitized
+        return dropped
 
     # ------------------------------------------------------------------
     # Progresión RPG (XP y Nivel)

@@ -3,6 +3,9 @@
 !.env.example
 session.json
 dj_memory.json
+dj_memory.db
+*.db-wal
+*.db-shm
 track_cache.json
 user_prefs.json
 audit/
@@ -30,6 +33,7 @@ temp_dj*.mp3
 # Empaquetado Nuitka, PyInstaller y Releases
 build/
 dist/
+target/
 TidalFastDJ_Portable/
 *.build/
 *.dist/

@@ -337,8 +337,7 @@ class GeminiFilterAndFallbackPropertyTests(unittest.TestCase):
         error_seq=st.lists(st.sampled_from(["429 RESOURCE_EXHAUSTED", "404 NOT_FOUND", "500 INTERNAL"]), min_size=1, max_size=8)
     )
     def test_error_sequences_always_degrade_cleanly_to_offline_fallback(self, error_seq: list[str]) -> None:
-        with tempfile.TemporaryDirectory(prefix="tf_brain_prop_") as tmp:
-            mem = DJMemory(Path(tmp) / "dj_memory.json")
+        with tempfile.TemporaryDirectory(prefix="tf_brain_prop_") as tmp, DJMemory(Path(tmp) / "dj_memory.json") as mem:
             with patch("dj_brain.genai.Client") as mock_cli_cls:
                 idx = {"i": 0}
 
@@ -778,10 +777,10 @@ class ConcurrencyAndMathInvariantTests(unittest.TestCase):
                 },
             }
             p.write_text(json.dumps(payload, default=str), encoding="utf-8")
-            mem = DJMemory(path=p)
-            self.assertEqual(mem.xp, 0)
-            self.assertIn("1", mem.get_excluded_track_ids())
-            self.assertIn("2", mem.get_excluded_track_ids())
-            self.assertIn("rotacion_y_afines", mem.get_recent_pillars(count=10))
-            stats = mem.get_stats()
-            self.assertIsInstance(stats, dict)
+            with DJMemory(path=p) as mem:
+                self.assertEqual(mem.xp, 0)
+                self.assertIn("1", mem.get_excluded_track_ids())
+                self.assertIn("2", mem.get_excluded_track_ids())
+                self.assertIn("rotacion_y_afines", mem.get_recent_pillars(count=10))
+                stats = mem.get_stats()
+                self.assertIsInstance(stats, dict)

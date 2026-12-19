@@ -1,0 +1,14 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = [".venv", ".runtime", "build", "dist", "target", "*.build", "*.dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_configs = true
+ignore_missing_imports = true
+exclude = ["^\\.venv/", "^\\.runtime/", "^build/", "^dist/", "^target/"]

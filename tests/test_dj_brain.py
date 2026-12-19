@@ -25,8 +25,7 @@ class DJBrainTests(unittest.TestCase):
         self.assertNotIn("pausa", cleaned)
         self.assertNotIn("*", cleaned)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             brain = dj_brain.DJBrain(mem, api_key="fake-offline-key")
             fake_plan = dj_brain.CuratedBlockPlan(
                 vibe_title="Bossa y Groove",
@@ -67,8 +66,7 @@ class DJBrainTests(unittest.TestCase):
         self.assertIs(h_es, dj_brain.TIME_GREETING_HINTS_ES)
 
     def test_select_pillar_avoids_recent_4_and_rotation_on_vibe_change(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             mem._data["recent_pillars"] = [
                 "descubrimiento_radar",
                 "joyas_olvidadas",
@@ -92,8 +90,7 @@ class DJBrainTests(unittest.TestCase):
     def test_generate_block_prompt_anti_repetition_and_candidate_buffer(self) -> None:
         import time
 
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             now = time.time()
             mem._data["played"] = [
                 {"id": str(i), "title": f"Track {i}", "artist": f"PlayedArt {i}", "ts": now - (100 - i)}
@@ -139,8 +136,7 @@ class DJBrainTests(unittest.TestCase):
     def test_genre_isolation_on_user_prompt_and_continuity_anchor(self) -> None:
         import time
 
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             now = time.time()
             mem._data["artist_scores"] = {
                 "mc hariel": {"name": "MC Hariel", "score": 25.0, "ts": now},
@@ -205,8 +201,7 @@ class DJBrainTests(unittest.TestCase):
             self.assertNotIn("Cumbia Mix", msg)
 
     def test_gemini_model_rotation_with_cooldown_on_429_503_404(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             brain = dj_brain.DJBrain(mem, api_key="fake-offline-key")
             called_models: list[str] = []
 
@@ -249,8 +244,7 @@ class DJBrainTests(unittest.TestCase):
         self.assertIn("AC/DC", pt_clean)
         self.assertIn("R e B", pt_clean)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             with patch("dj_brain.genai.Client") as mock_client:
                 dj_brain.DJBrain(mem, api_key="fake-offline-key")
                 http_opts = mock_client.call_args.kwargs["http_options"]
@@ -329,8 +323,7 @@ class DJBrainTests(unittest.TestCase):
         self.assertEqual(fetched, sorted_models)
 
     def test_auto_mode_429_404_fallback_gemma_compat_and_offline_recovery(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             brain = dj_brain.DJBrain(
                 mem,
                 api_key="fake-offline-key",
@@ -432,8 +425,7 @@ class DJBrainTests(unittest.TestCase):
             self.assertEqual(plan.tracks[0].artist, "Daft Punk")
 
     def test_dj_brain_and_test_gemini_model_normalize_auto_labels(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             for raw_auto in ("", "   ", "auto", "Auto (recommended)", "Auto (recomendado)"):
                 brain = dj_brain.DJBrain(mem, api_key="fake-offline-key", primary_model=raw_auto)
                 self.assertEqual(brain.configured_model, "auto")
@@ -462,8 +454,7 @@ class DJBrainTests(unittest.TestCase):
     def test_dj_brain_fallback_active_locked_when_all_models_unavailable(self) -> None:
         import threading
 
-        with tempfile.TemporaryDirectory(prefix="tf_brain_lock_") as tmp:
-            mem = dj_memory.DJMemory(path=Path(tmp) / "mem.json")
+        with tempfile.TemporaryDirectory(prefix="tf_brain_lock_") as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.json") as mem:
             with patch("dj_brain.genai.Client"):
                 brain = dj_brain.DJBrain(mem, api_key="fake-offline-key", primary_model="auto")
             for m in list(brain._models):

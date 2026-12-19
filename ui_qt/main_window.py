@@ -1123,8 +1123,13 @@ class TidalFastQtWindow(QMainWindow):
                 ):
                     self._toggle_windowshade()
                     return True
+            elif watched is self and etype == QEvent.Type.WindowActivate:
+                if hasattr(self, "dj_console"):
+                    self.dj_console.stage.set_window_active(True)
             elif watched is self and etype in (QEvent.Type.Leave, QEvent.Type.WindowDeactivate):
                 self._update_edge_cursor(Qt.Edge(0))
+                if etype == QEvent.Type.WindowDeactivate and hasattr(self, "dj_console"):
+                    self.dj_console.stage.set_window_active(False)
         return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -1166,6 +1171,14 @@ class TidalFastQtWindow(QMainWindow):
             self.dj_console.stage.set_resizing(False)
         if hasattr(self, "root_frame"):
             self.root_frame.update()
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "dj_console"):
+            if self.isMinimized():
+                self.dj_console.set_window_visible(False)
+            elif self.isVisible():
+                self.dj_console.set_window_visible(True)
+        super().changeEvent(event)
 
     def hideEvent(self, event) -> None:
         self.dj_console.set_window_visible(False)

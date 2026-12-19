@@ -964,6 +964,10 @@ class TidalFastQtApp:
         except Exception:
             logger.warning("Error cerrando pool de red", exc_info=True)
         try:
+            self.memory.close()
+        except Exception:
+            logger.debug("Error cerrando memoria DJ", exc_info=True)
+        try:
             self.audio.close()
         except Exception:
             logger.debug("Error cerrando motor de audio", exc_info=True)

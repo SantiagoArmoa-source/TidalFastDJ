@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 from typing import Callable, Optional
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -138,13 +139,16 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._is_paused: bool = False
         self._position: float = 0.0
         self._window_visible: bool = True
+        self._window_active: bool = True
         self._resizing: bool = False
         self._bars: int = 14
         self._levels: list[float] = [0.0] * self._bars
         self._peaks: list[float] = [0.0] * self._bars
         self._phase: float = 0.0
         self._scale: float = 1.0
+        self._last_tick_mono: float = time.monotonic()
         self._cache_colors(skin)
+        self._cache_fonts()
         self.setFixedSize(124, 74)
 
         self._timer = QTimer(self)
@@ -163,12 +167,20 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._c_lcd_acc = QColor(skin.lcd_accent)
         self._pen_peak = QPen(QColor(skin.spectrum_peak), 1)
 
+    def _cache_fonts(self) -> None:
+        lcd_font = self._skin.font_lcd or "Consolas"
+        self._font_icon = QFont(lcd_font, max(11, int(12 * self._scale)), QFont.Weight.Bold)
+        self._font_time = QFont(lcd_font, max(13, int(15 * self._scale)), QFont.Weight.Bold)
+
     def set_skin(self, skin: Skin) -> None:
         self._cache_colors(skin)
-        super().set_skin(skin)
+        self._skin = skin
+        self._cache_fonts()
+        self.update()
 
     def set_scale(self, scale: float) -> None:
         self._scale = max(1.0, min(2.2, scale))
+        self._cache_fonts()
         self.setFixedSize(int(round(124 * self._scale)), int(round(74 * self._scale)))
         self.update()
 
@@ -189,6 +201,10 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._window_visible = bool(visible)
         self._sync_timer()
 
+    def set_window_active(self, active: bool) -> None:
+        self._window_active = bool(active)
+        self._sync_timer()
+
     def set_resizing(self, resizing: bool) -> None:
         self._resizing = bool(resizing)
         self._sync_timer()
@@ -201,7 +217,11 @@ class StageVisualizerWidget(_SkinnedWidget):
 
     def _sync_timer(self) -> None:
         if self._is_animating():
+            target_interval = 16 if self._window_active else 33
+            if self._timer.interval() != target_interval:
+                self._timer.setInterval(target_interval)
             if not self._timer.isActive():
+                self._last_tick_mono = time.monotonic()
                 self._timer.start()
         elif self._timer.isActive():
             self._timer.stop()
@@ -218,31 +238,38 @@ class StageVisualizerWidget(_SkinnedWidget):
         if not self._window_visible or not self.isVisible():
             self._timer.stop()
             return
-        self._phase += 0.14
+        now_mono = time.monotonic()
+        dt = min(0.1, max(0.0, now_mono - self._last_tick_mono))
+        self._last_tick_mono = now_mono
+        step = dt * 60.0
+        self._phase += 0.14 * step
         st = self._dj_state
         active = st in ("playing", "speaking", "thinking") and not self._is_paused
         dirty = active
         for i in range(self._bars):
             if st == "thinking":
                 target = 0.15 + 0.55 * (0.5 + 0.5 * math.sin(self._phase * 1.4 - i * 0.45))
-                self._levels[i] = self._levels[i] * 0.65 + target * 0.35
+                alpha = 0.65 ** step
+                self._levels[i] = self._levels[i] * alpha + target * (1.0 - alpha)
             elif st == "speaking":
                 ctr = 1.0 - abs(i - self._bars / 2.0) / (self._bars / 2.0)
                 target = min(1.0, max(0.12, (0.35 + 0.65 * ctr) * random.uniform(0.55, 1.0)))
-                self._levels[i] = self._levels[i] * 0.6 + target * 0.4
+                alpha = 0.6 ** step
+                self._levels[i] = self._levels[i] * alpha + target * (1.0 - alpha)
             elif active:
                 bias = 1.0 - (i / self._bars) * 0.30
                 wave = 0.5 + 0.5 * math.sin(self._phase + i * 0.65)
                 target = min(1.0, max(0.08, (0.28 + 0.52 * wave) * bias + random.uniform(-0.10, 0.14)))
-                self._levels[i] = self._levels[i] * 0.72 + target * 0.28
+                alpha = 0.72 ** step
+                self._levels[i] = self._levels[i] * alpha + target * (1.0 - alpha)
             elif self._levels[i] > 0.0:
-                self._levels[i] = max(0.0, self._levels[i] - 0.06)
+                self._levels[i] = max(0.0, self._levels[i] - 0.06 * step)
                 dirty = True
 
             if self._levels[i] >= self._peaks[i]:
                 self._peaks[i] = self._levels[i]
             elif self._peaks[i] > 0.0:
-                self._peaks[i] = max(0.0, self._peaks[i] - 0.015)
+                self._peaks[i] = max(0.0, self._peaks[i] - 0.015 * step)
                 dirty = True
 
         if dirty:
@@ -253,7 +280,6 @@ class StageVisualizerWidget(_SkinnedWidget):
     def paintEvent(self, _event: QPaintEvent) -> None:
         p = QPainter(self)
         try:
-            skin = self._skin
             cw = max(80, self.width())
             ch = max(48, self.height())
             p.fillRect(0, 0, cw, ch, self._c_bg)
@@ -261,16 +287,15 @@ class StageVisualizerWidget(_SkinnedWidget):
             p.drawRect(0, 0, cw - 1, ch - 1)
 
             sx, sy = cw / 124.0, ch / 74.0
-            lcd_font = skin.font_lcd or "Consolas"
             icon = {"playing": "▶", "paused": "||", "speaking": "🎙", "thinking": "◌", "error": "!"}.get(
                 self._dj_state, "■"
             )
             p.setPen(self._c_accent)
-            p.setFont(QFont(lcd_font, max(11, int(12 * sy)), QFont.Weight.Bold))
+            p.setFont(self._font_icon)
             p.drawText(QRectF(6 * sx, 3 * sy, 18 * sx, 22 * sy), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, icon)
 
             p.setPen(self._c_fg)
-            p.setFont(QFont(lcd_font, max(13, int(15 * sy)), QFont.Weight.Bold))
+            p.setFont(self._font_time)
             p.drawText(
                 QRectF(26 * sx, 2 * sy, cw - 30 * sx, 24 * sy),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
