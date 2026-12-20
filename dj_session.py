@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from audio_analyzer import AudioAnalyzer
 from audio_engine import AudioEngine
 from dj_brain import (
     DEFAULT_DJ_PERSONA,
@@ -88,6 +89,7 @@ class DJSession:
         dj_persona: str = DEFAULT_DJ_PERSONA,
         dj_speech_frequency: str = DEFAULT_DJ_SPEECH_FREQUENCY,
         transition_fade_ms: int = 0,
+        audio_analyzer: Optional[AudioAnalyzer] = None,
         on_state_change: Optional[Callable[[str, str], None]] = None,
         on_block_change: Optional[Callable[[CuratedBlock, int], None]] = None,
         on_track_change: Optional[Callable[[StreamInfo, int, int], None]] = None,
@@ -140,6 +142,7 @@ class DJSession:
         self._current_index: int = -1
         self._current_stream: Optional[StreamInfo] = None
         self._track_completed_credited: bool = False
+        self._outro_cue_triggered_key: Optional[tuple[int, int, int]] = None
         self._skips_in_block: int = 0
         self._block_generation: int = 0
         self._play_request_seq: int = 0
@@ -168,6 +171,12 @@ class DJSession:
         self._preloader = NextTrackPreloader(
             stream_resolver=self.tidal.get_track_stream,
             quality_getter=lambda: str(getattr(self.tidal, "preferred_quality_name", "HI_RES_LOSSLESS")),
+        )
+        # Analizador DSP opcional en segundo plano (degrada a no-op si falta tidalfast_dsp)
+        self._audio_analyzer = (
+            audio_analyzer
+            if audio_analyzer is not None
+            else AudioAnalyzer(stream_resolver=self.tidal.get_track_stream)
         )
 
     # ------------------------------------------------------------------
@@ -429,6 +438,7 @@ class DJSession:
         self.voice.stop_speaking()
         self._preloader.close()
         self._stream_bridge.close()
+        self._audio_analyzer.close()
         if self._monitor_thread is not None and self._monitor_thread.is_alive():
             self._monitor_thread.join(timeout=2.0)
         self._monitor_thread = None
@@ -1138,6 +1148,11 @@ class DJSession:
         with self._lock:
             next_track = self._peek_next_track_unlocked()
         self._preloader.schedule(next_track)
+        if next_track is not None:
+            self._audio_analyzer.schedule(
+                int(getattr(next_track, "track_id", 0) or 0),
+                float(getattr(next_track, "duration", 0.0) or 0.0),
+            )
 
     def _resolve_and_play_track(
         self,
@@ -1282,6 +1297,16 @@ class DJSession:
             else ""
         )
         next_label = f"{next_meta.artist} - {next_meta.title}" if next_meta is not None else ""
+        cur_audio_hint = (
+            self._audio_analyzer.get_prompt_hint(cur_stream.metadata.track_id)
+            if cur_stream is not None
+            else {}
+        )
+        next_audio_hint = (
+            self._audio_analyzer.get_prompt_hint(next_meta.track_id)
+            if next_meta is not None
+            else {}
+        )
 
         plan, pillar = self.brain.generate_block(
             mode=mode,
@@ -1297,6 +1322,8 @@ class DJSession:
             extra_played_labels=block_track_labels,
             current_track_label=cur_label,
             next_track_label=next_label,
+            current_track_audio=cur_audio_hint or None,
+            next_track_audio=next_audio_hint or None,
             voice_name=self.voice.voice_name,
             persona=persona,
         )
@@ -1495,6 +1522,8 @@ class DJSession:
         persona: str,
         expected_gen: int,
         expected_seq: int,
+        current_track_audio: Optional[dict[str, float]] = None,
+        next_track_audio: Optional[dict[str, float]] = None,
     ) -> None:
         if self._stop_event.wait(0.45):
             return
@@ -1511,6 +1540,8 @@ class DJSession:
                 album=album,
                 year=year,
                 user_prompt=user_prompt,
+                current_track_audio=current_track_audio,
+                next_track_audio=next_track_audio,
                 voice_name=self.voice.voice_name,
                 persona=persona,
             )
@@ -1716,10 +1747,76 @@ class DJSession:
         if not self.auto_dj or self.brain is None:
             return
 
-        # 2. Prefetch en segundo plano al llegar a las últimas 2 canciones del bloque
+        # 2. Disparo opcional de locución en cola usando `outro_cue_sec` cacheado
+        self._maybe_trigger_outro_cue(block=block, stream=stream, pos=pos, dur=dur, status=st, gen=gen)
+
+        # 3. Prefetch en segundo plano al llegar a las últimas 2 canciones del bloque
         remaining_tracks_in_block = len(block.tracks) - idx
         if remaining_tracks_in_block <= 2:
             self._maybe_start_prefetch(gen)
+
+    def _maybe_trigger_outro_cue(
+        self,
+        *,
+        block: CuratedBlock,
+        stream: StreamInfo,
+        pos: float,
+        dur: float,
+        status: dict[str, Any],
+        gen: int,
+    ) -> None:
+        """Dispara locución de outro cuando existe `outro_cue_sec` válido antes del EOF."""
+        if self.voice.muted or bool(status.get("ducking")):
+            return
+        meta = stream.metadata
+        track_id = int(getattr(meta, "track_id", 0) or 0)
+        cue_sec = self._audio_analyzer.get_outro_cue_sec(track_id, dur)
+        if cue_sec is None or pos < cue_sec or pos >= (dur - 1.0):
+            return
+
+        with self._lock:
+            if (
+                self._stop_event.is_set()
+                or self._sleep_fading
+                or self._dj_speech_frequency == "intro_only"
+                or self._block_generation != gen
+                or self._current_stream is not stream
+            ):
+                return
+            req_seq = self._play_request_seq
+            trigger_key = (gen, req_seq, track_id)
+            if self._outro_cue_triggered_key == trigger_key:
+                return
+            self._outro_cue_triggered_key = trigger_key
+            next_meta = self._peek_next_track_unlocked()
+            persona = self._dj_persona
+            prompt = self._active_prompt or self._manual_seed_context
+
+        cur_label = f"{meta.artist} - {meta.title}"
+        next_label = f"{next_meta.artist} - {next_meta.title}" if next_meta is not None else ""
+        cur_audio_hint = self._audio_analyzer.get_prompt_hint(track_id) or None
+        next_audio_hint = (
+            self._audio_analyzer.get_prompt_hint(next_meta.track_id) if next_meta is not None else None
+        ) or None
+        threading.Thread(
+            target=self._speak_track_transition,
+            kwargs={
+                "current_track": cur_label,
+                "vibe_title": block.vibe_title,
+                "vibe_tag": block.vibe_tag,
+                "next_track": next_label,
+                "album": str(getattr(meta, "album", "") or ""),
+                "year": getattr(meta, "year", None),
+                "user_prompt": prompt,
+                "persona": persona,
+                "expected_gen": gen,
+                "expected_seq": req_seq,
+                "current_track_audio": cur_audio_hint,
+                "next_track_audio": next_audio_hint,
+            },
+            name="TidalFast-OutroCueVoice",
+            daemon=True,
+        ).start()
 
     def _maybe_start_prefetch(self, expected_gen: int) -> None:
         now_mono = time.monotonic()

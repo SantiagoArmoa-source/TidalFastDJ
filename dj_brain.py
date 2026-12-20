@@ -580,6 +580,20 @@ def _resolve_voice_persona(
     return base_prompt, hints, live_hint
 
 
+def _format_audio_hint(raw_hint: Optional[dict[str, float]]) -> str:
+    """Formatea métricas DSP opcionales (`bpm`, `energy_mean`) para prompts sin exigir presencia."""
+    if not isinstance(raw_hint, dict):
+        return ""
+    parts: list[str] = []
+    bpm = raw_hint.get("bpm")
+    if isinstance(bpm, (int, float)) and 70.0 <= float(bpm) <= 180.0:
+        parts.append(f"~{float(bpm):.0f} BPM")
+    energy = raw_hint.get("energy_mean")
+    if isinstance(energy, (int, float)) and 0.0 < float(energy) <= 1.0:
+        parts.append(f"energía {float(energy):.2f}")
+    return ", ".join(parts)
+
+
 class BrainError(RuntimeError):
     """Error base del cerebro curador."""
 
@@ -836,6 +850,8 @@ class DJBrain:
         extra_played_labels: Iterable[str] = (),
         current_track_label: str = "",
         next_track_label: str = "",
+        current_track_audio: Optional[dict[str, float]] = None,
+        next_track_audio: Optional[dict[str, float]] = None,
         voice_name: Optional[str] = None,
         language: Optional[str] = None,
         persona: Optional[str] = None,
@@ -945,9 +961,13 @@ class DJBrain:
             )
 
         if current_track_label:
-            prompt_parts.append(f"Tema sonando o recién terminado: {current_track_label}")
+            cur_audio_hint = _format_audio_hint(current_track_audio)
+            suffix = f" [{cur_audio_hint}]" if cur_audio_hint else ""
+            prompt_parts.append(f"Tema sonando o recién terminado: {current_track_label}{suffix}")
         if (next_track_label or "").strip():
-            prompt_parts.append(f"Próximo tema previsto en cola: {next_track_label.strip()}")
+            next_audio_hint = _format_audio_hint(next_track_audio)
+            suffix = f" [{next_audio_hint}]" if next_audio_hint else ""
+            prompt_parts.append(f"Próximo tema previsto en cola: {next_track_label.strip()}{suffix}")
 
         # Preservar orden de recencia en artistas bloqueados (sin ordenar alfabéticamente)
         blocked_list: list[str] = []
@@ -1077,6 +1097,8 @@ class DJBrain:
         album: str = "",
         year: Optional[int | str] = None,
         user_prompt: str = "",
+        current_track_audio: Optional[dict[str, float]] = None,
+        next_track_audio: Optional[dict[str, float]] = None,
         voice_name: Optional[str] = None,
         language: Optional[str] = None,
         persona: Optional[str] = None,
@@ -1101,7 +1123,12 @@ class DJBrain:
             ctx_parts.append(f"Año: {clean_year}.")
         clean_next = (next_track or "").strip()
         if clean_next:
-            ctx_parts.append(f"Próximo tema: {clean_next}.")
+            next_audio_hint = _format_audio_hint(next_track_audio)
+            suffix = f" [{next_audio_hint}]" if next_audio_hint else ""
+            ctx_parts.append(f"Próximo tema: {clean_next}{suffix}.")
+        cur_audio_hint = _format_audio_hint(current_track_audio)
+        if cur_audio_hint:
+            ctx_parts.append(f"Pulso/energía actual: {cur_audio_hint}.")
         if (user_prompt or "").strip():
             ctx_parts.append(f"Mood del oyente: {user_prompt.strip()}.")
         if live_lang_hint:

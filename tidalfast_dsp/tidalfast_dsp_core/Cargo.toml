@@ -1,0 +1,9 @@
+[package]
+name = "tidalfast_dsp_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust DSP core for TidalFast DJ (energy, silence cues, BPM estimation)"
+
+[lib]
+crate-type = ["rlib"]

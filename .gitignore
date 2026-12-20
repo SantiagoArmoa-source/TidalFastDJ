@@ -8,6 +8,7 @@ dj_memory.db
 *.db-shm
 track_cache.json
 lyrics_cache.json
+audio_analysis_cache.json
 user_prefs.json
 audit/
 REPORTE_*.md

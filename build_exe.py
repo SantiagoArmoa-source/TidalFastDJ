@@ -11,6 +11,7 @@ Genera `TidalFastDJ_Portable/TidalFastDJ.exe` listo para abrir sin consola, incl
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import shutil
 import sqlite3
 import subprocess
@@ -396,6 +397,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _find_tidalfast_dsp_pyd() -> Optional[Path]:
+    """Localiza el módulo compilado opcional `tidalfast_dsp*.pyd` si existe."""
+    search_dirs = (BASE_DIR, BASE_DIR / "libs", BASE_DIR / "tidalfast_dsp")
+    for directory in search_dirs:
+        if directory.is_dir():
+            matches = sorted(directory.glob("tidalfast_dsp*.pyd"))
+            if matches:
+                return matches[0]
+    spec = importlib.util.find_spec("tidalfast_dsp")
+    if spec is not None and spec.origin:
+        origin_path = Path(spec.origin)
+        if origin_path.is_file() and origin_path.suffix.lower() == ".pyd":
+            return origin_path
+        if origin_path.name == "__init__.py" and origin_path.parent.is_dir():
+            matches = sorted(origin_path.parent.glob("tidalfast_dsp*.pyd"))
+            if matches:
+                return matches[0]
+    return None
+
+
 def _copy_runtime_resources(
     target_dir: Path,
     ico_path: Path,
@@ -430,6 +451,13 @@ def _copy_runtime_resources(
         print(f"Incluida: {libs_dst / 'tidalfast_win.dll'}")
     else:
         print("INFO: tidalfast_win.dll no encontrada (opcional; SMTC usará fallback no-op).")
+
+    dsp_pyd_src = _find_tidalfast_dsp_pyd()
+    if dsp_pyd_src is not None and dsp_pyd_src.is_file():
+        shutil.copy2(dsp_pyd_src, target_dir / dsp_pyd_src.name)
+        print(f"Incluida: {target_dir / dsp_pyd_src.name}")
+    else:
+        print("INFO: tidalfast_dsp*.pyd no encontrado (opcional; análisis DSP usará fallback no-op).")
 
     if preserved_dir is not None:
         env_example_src = BASE_DIR / ".env.example"
