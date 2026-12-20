@@ -346,6 +346,33 @@ class ConfigAndPrefsTests(unittest.TestCase):
             finally:
                 list_prefs.close()
 
+    def test_user_prefs_visualizer_defaults_validation_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "prefs_vis.json"
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertTrue(prefs.visualizer_live_fft)
+                self.assertFalse(prefs.visualizer_gpu_shader)
+
+                # Valores no booleanos se ignoran
+                prefs.update(immediate=True, visualizer_live_fft="no", visualizer_gpu_shader=1)
+                self.assertTrue(prefs.visualizer_live_fft)
+                self.assertFalse(prefs.visualizer_gpu_shader)
+
+                # Valores válidos persisten
+                prefs.update(immediate=True, visualizer_live_fft=False, visualizer_gpu_shader=True)
+                self.assertFalse(prefs.visualizer_live_fft)
+                self.assertTrue(prefs.visualizer_gpu_shader)
+            finally:
+                prefs.close()
+
+            reloaded = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertFalse(reloaded.visualizer_live_fft)
+                self.assertTrue(reloaded.visualizer_gpu_shader)
+            finally:
+                reloaded.close()
+
 
 if __name__ == "__main__":
     unittest.main()

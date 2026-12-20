@@ -107,6 +107,8 @@ class DesktopCallbacks:
     on_scrobble_lastfm_toggle: Optional[Callable[[bool], None]] = None
     on_integrations_creds_saved: Optional[Callable[[dict[str, str]], None]] = None
     on_lyrics_panel_toggled: Optional[Callable[[bool], None]] = None
+    on_visualizer_live_fft_change: Optional[Callable[[bool], None]] = None
+    on_visualizer_gpu_shader_change: Optional[Callable[[bool], None]] = None
 
 
 def _format_mmss(seconds: float) -> str:

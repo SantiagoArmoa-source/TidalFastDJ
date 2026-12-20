@@ -1,7 +1,10 @@
-//! Thin PyO3 bindings for `tidalfast_dsp_core`.
+//! Thin PyO3 bindings for `tidalfast_dsp_core` and optional Windows WASAPI loopback.
+
+mod wasapi_loopback;
 
 use pyo3::prelude::*;
 use tidalfast_dsp_core as core;
+use wasapi_loopback::LoopbackCapture;
 
 /// Python-visible track DSP analysis result.
 #[pyclass(get_all)]
@@ -62,10 +65,79 @@ fn analyze_pcm(
     core::analyze_pcm(&samples, sample_rate, total_duration_sec, buckets).into()
 }
 
+/// Computes `bands` log-spaced FFT spectrum levels clamped to `0.0..=1.0`.
+#[pyfunction]
+#[pyo3(signature = (samples, sample_rate=48000, bands=14))]
+fn compute_spectrum(samples: Vec<f32>, sample_rate: u32, bands: usize) -> Vec<f32> {
+    core::compute_spectrum(&samples, sample_rate, bands)
+}
+
+/// Optional Windows WASAPI loopback spectrum reader with idempotent stop.
+#[pyclass]
+pub struct LoopbackSpectrum {
+    inner: LoopbackCapture,
+}
+
+#[pymethods]
+impl LoopbackSpectrum {
+    #[new]
+    #[pyo3(signature = (bands=14))]
+    fn new(bands: usize) -> Self {
+        Self {
+            inner: LoopbackCapture::new(bands),
+        }
+    }
+
+    fn start(&self) -> bool {
+        self.inner.start()
+    }
+
+    fn stop(&self) {
+        self.inner.stop();
+    }
+
+    #[pyo3(signature = (bands=14))]
+    fn read_spectrum(&self, bands: usize) -> Option<Vec<f32>> {
+        self.inner.read_spectrum(bands)
+    }
+
+    fn is_running(&self) -> bool {
+        self.inner.is_running()
+    }
+
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+}
+
+/// Starts the module-level WASAPI loopback capture singleton.
+#[pyfunction]
+fn start_loopback() -> bool {
+    wasapi_loopback::start_loopback()
+}
+
+/// Reads the latest smoothed FFT bands from the module-level loopback singleton.
+#[pyfunction]
+#[pyo3(signature = (bands=14))]
+fn read_spectrum(bands: usize) -> Option<Vec<f32>> {
+    wasapi_loopback::read_spectrum(bands)
+}
+
+/// Idempotently stops the module-level WASAPI loopback capture singleton.
+#[pyfunction]
+fn stop_loopback() {
+    wasapi_loopback::stop_loopback();
+}
+
 /// Native optional DSP module for TidalFast DJ.
 #[pymodule]
 fn tidalfast_dsp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TrackAnalysis>()?;
+    m.add_class::<LoopbackSpectrum>()?;
     m.add_function(wrap_pyfunction!(analyze_pcm, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_spectrum, m)?)?;
+    m.add_function(wrap_pyfunction!(start_loopback, m)?)?;
+    m.add_function(wrap_pyfunction!(read_spectrum, m)?)?;
+    m.add_function(wrap_pyfunction!(stop_loopback, m)?)?;
     Ok(())
 }

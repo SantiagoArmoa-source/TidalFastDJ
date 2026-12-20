@@ -1939,6 +1939,112 @@ class QtUIV2Tests(unittest.TestCase):
             i18n.set_language("es")
             win.close()
 
+    def test_stage_visualizer_live_fft_decay_and_offscreen_gl_fallback(self) -> None:
+        import math
+        from unittest.mock import MagicMock, patch
+
+        import i18n
+        from skin_manager import SkinManager
+        from ui_qt.main_window import TidalFastQtWindow
+        from ui_qt.widgets_qt import StageVisualizerWidget
+
+        skin = SkinManager().active_skin
+        stage = StageVisualizerWidget(skin, live_fft_enabled=True, gpu_shader_enabled=True)
+        try:
+            # In offscreen mode QOpenGLWidget creation must be skipped cleanly.
+            self.assertFalse(stage.is_using_gpu_shader())
+            self.assertIsNone(stage._gl_canvas)
+
+            # Toggling GPU shader off tears down any active GL canvas cleanly.
+            fake_canvas = MagicMock()
+            stage._gl_canvas = fake_canvas
+            stage.set_gpu_shader_enabled(False)
+            self.assertIsNone(stage._gl_canvas)
+            fake_canvas.cleanup_gl.assert_called_once()
+            fake_canvas.hide.assert_called_once()
+            fake_canvas.setParent.assert_called_once_with(None)
+            fake_canvas.deleteLater.assert_called_once()
+
+            stage.set_live_fft_enabled(True)
+            stage.set_playback(dj_state="playing", is_paused=False, position=5.0)
+            stage.show()
+            self._app.processEvents()
+
+            # Feed live bands including NaN / negative / > 1.0 values.
+            stage.set_spectrum_bands([0.9, math.nan, -0.4, 2.0] + [0.5] * 10)
+            stage._last_tick_mono = 10.0
+            with patch("ui_qt.widgets_qt.time.monotonic", return_value=10.033):
+                stage._tick()
+            self.assertTrue(stage.is_using_live_fft())
+            self.assertGreater(stage._levels[0], 0.3)
+            self.assertEqual(stage._levels[1], 0.0)
+            self.assertEqual(stage._levels[2], 0.0)
+            self.assertLessEqual(stage._levels[3], 1.0)
+            self.assertTrue(all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in stage._levels))
+
+            # Pause decays levels to zero and stops timer cleanly.
+            stage.set_playback(dj_state="paused", is_paused=True, position=5.0)
+            self.assertFalse(stage.is_using_live_fft())
+            t = 10.033
+            for _ in range(90):
+                t += 0.05
+                with patch("ui_qt.widgets_qt.time.monotonic", return_value=t):
+                    stage._tick()
+            self.assertTrue(all(v == 0.0 for v in stage._levels))
+            self.assertTrue(all(v == 0.0 for v in stage._peaks))
+            self.assertFalse(stage._timer.isActive())
+
+            # Provider fallback returns None without crashing.
+            stage.set_spectrum_bands(None)
+            stage.set_spectrum_provider(lambda _n: None)
+            stage.set_playback(dj_state="playing", is_paused=False, position=6.0)
+            with patch("ui_qt.widgets_qt.time.monotonic", return_value=t + 0.02):
+                stage._tick()
+            self.assertFalse(stage.is_using_live_fft())
+
+            # Hidden window stops timer immediately.
+            stage.set_window_visible(False)
+            self.assertFalse(stage._timer.isActive())
+        finally:
+            stage._timer.stop()
+            stage.close()
+
+        # Verify Appearance tab checkboxes sync with _blocked_signals and retranslate ES/EN.
+        fired: list[tuple[str, bool]] = []
+        cb = _make_noop_callbacks()
+        cb.on_visualizer_live_fft_change = lambda val: fired.append(("fft", val))
+        cb.on_visualizer_gpu_shader_change = lambda val: fired.append(("gpu", val))
+        win = TidalFastQtWindow(
+            SkinManager(),
+            cb,
+            initial_visualizer_live_fft=True,
+            initial_visualizer_gpu_shader=False,
+            enable_tray=False,
+        )
+        try:
+            sv = win.settings_view
+            self.assertTrue(sv.chk_visualizer_live_fft.isChecked())
+            self.assertFalse(sv.chk_visualizer_gpu_shader.isChecked())
+            sv.refresh_from_snapshot({"visualizer_live_fft": False, "visualizer_gpu_shader": True})
+            self.assertFalse(sv.chk_visualizer_live_fft.isChecked())
+            self.assertTrue(sv.chk_visualizer_gpu_shader.isChecked())
+            self.assertEqual(fired, [])
+
+            sv.chk_visualizer_live_fft.setChecked(True)
+            sv.chk_visualizer_gpu_shader.setChecked(False)
+            self.assertEqual(fired, [("fft", True), ("gpu", False)])
+            self.assertFalse(win.dj_console.stage.is_using_gpu_shader())
+
+            win.set_language("en", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.gb_visualizer.title(), i18n.tr("settings.visualizer_group"))
+            win.set_language("es", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.gb_visualizer.title(), i18n.tr("settings.visualizer_group"))
+        finally:
+            i18n.set_language("es")
+            win.close()
+
 
 def i18n_qt_horiz():
     from PySide6.QtCore import Qt

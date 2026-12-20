@@ -2,19 +2,259 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import random
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from audio_engine import EQ_FREQUENCIES, EQ_MAX_DB, EQ_MIN_DB
 from i18n import tr
 from skin_manager import Skin
 from ui.callbacks import EQ_BAND_LABELS, EQ_PRESETS, _format_mmss
+
+try:
+    from PySide6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+except ImportError:  # pragma: no cover - optional OpenGL module fallback
+    QOpenGLShader = None  # type: ignore[assignment,misc]
+    QOpenGLShaderProgram = None  # type: ignore[assignment,misc]
+    QOpenGLWidget = None  # type: ignore[assignment,misc]
+
+logger = logging.getLogger(__name__)
+
+_GL_VERTEX_SRC = """
+#version 120
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"""
+
+_GL_FRAGMENT_SRC = """
+#version 120
+varying vec2 v_uv;
+uniform float u_levels[14];
+uniform float u_peaks[14];
+uniform vec3 u_bg;
+uniform vec3 u_low;
+uniform vec3 u_mid;
+uniform vec3 u_high;
+uniform vec3 u_peak;
+uniform vec3 u_accent;
+uniform int u_state;
+
+void main() {
+    float bars = 14.0;
+    float bar_pos = v_uv.x * bars;
+    int idx = int(clamp(floor(bar_pos), 0.0, 13.0));
+    float fx = fract(bar_pos);
+    float segs = 8.0;
+    float fy = fract(v_uv.y * segs);
+    float seg_idx = floor(v_uv.y * segs);
+
+    float lvl = 0.0;
+    float pk = 0.0;
+    for (int i = 0; i < 14; ++i) {
+        if (i == idx) {
+            lvl = u_levels[i];
+            pk = u_peaks[i];
+        }
+    }
+
+    vec3 col = u_bg;
+    float in_bar = step(0.10, fx) * step(fx, 0.90);
+    float in_seg = step(0.12, fy) * step(fy, 0.94);
+
+    if (in_bar > 0.5) {
+        float norm_seg = (seg_idx + 0.5) / segs;
+        vec3 base_col = u_low;
+        if (u_state == 1) {
+            base_col = (seg_idx < 5.0) ? u_mid : u_high;
+        } else if (u_state == 2) {
+            base_col = u_accent;
+        } else if (seg_idx >= segs - 2.0) {
+            base_col = u_high;
+        } else if (seg_idx >= segs - 4.0) {
+            base_col = u_mid;
+        }
+
+        float lit_segs = floor(lvl * segs + 0.5);
+        if (seg_idx < lit_segs && in_seg > 0.5) {
+            float glow = 0.85 + 0.25 * (1.0 - abs(fx - 0.5) * 2.0);
+            col = clamp(base_col * glow, 0.0, 1.0);
+        } else if (lvl > 0.02) {
+            float dist = abs(v_uv.y - lvl);
+            col = mix(col, base_col, exp(-dist * 10.0) * 0.20);
+        }
+
+        float pk_y = floor(pk * segs + 0.5) / segs;
+        if (pk > 0.01 && abs(v_uv.y - pk_y) < (1.0 / (segs * 3.2))) {
+            col = u_peak;
+        }
+        // Keep norm_seg referenced for strict GLSL compilers.
+        col = col + vec3(norm_seg * 0.0);
+    }
+
+    gl_FragColor = vec4(col, 1.0);
+}
+"""
+
+
+def _is_gl_platform_supported() -> bool:
+    """Returns False in headless/offscreen Qt modes where OpenGL surfaces must be skipped."""
+    if QOpenGLWidget is None or QOpenGLShader is None or QOpenGLShaderProgram is None:
+        return False
+    app = QApplication.instance()
+    if app is None:
+        return False
+    platform_name = (app.platformName() or "").strip().lower()
+    return platform_name not in ("offscreen", "minimal", "minimalegl")
+
+
+def _qcolor_vec3(color: QColor) -> tuple[float, float, float]:
+    return (color.redF(), color.greenF(), color.blueF())
+
+
+if QOpenGLWidget is not None:
+    class _SpectrumGlCanvas(QOpenGLWidget):  # type: ignore[misc,valid-type]
+        """Lightweight GLSL fragment-shader canvas for the 14 spectrum bars."""
+
+        def __init__(
+            self,
+            parent: QWidget,
+            *,
+            on_gl_failed: Callable[[], None],
+        ) -> None:
+            super().__init__(parent)
+            self._on_gl_failed = on_gl_failed
+            self._program: Optional[QOpenGLShaderProgram] = None
+            self._failed = False
+            self._levels: list[float] = [0.0] * 14
+            self._peaks: list[float] = [0.0] * 14
+            self._dj_state: str = "idle"
+            self._c_bg: tuple[float, float, float] = (0.0, 0.0, 0.0)
+            self._c_low: tuple[float, float, float] = (0.0, 1.0, 0.0)
+            self._c_mid: tuple[float, float, float] = (1.0, 1.0, 0.0)
+            self._c_high: tuple[float, float, float] = (1.0, 0.0, 0.0)
+            self._c_peak: tuple[float, float, float] = (1.0, 1.0, 1.0)
+            self._c_accent: tuple[float, float, float] = (0.0, 1.0, 1.0)
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        def set_palette_colors(
+            self,
+            bg: QColor,
+            low: QColor,
+            mid: QColor,
+            high: QColor,
+            peak: QColor,
+            accent: QColor,
+        ) -> None:
+            self._c_bg = _qcolor_vec3(bg)
+            self._c_low = _qcolor_vec3(low)
+            self._c_mid = _qcolor_vec3(mid)
+            self._c_high = _qcolor_vec3(high)
+            self._c_peak = _qcolor_vec3(peak)
+            self._c_accent = _qcolor_vec3(accent)
+            if not self._failed:
+                self.update()
+
+        def update_spectrum(self, levels: list[float], peaks: list[float], dj_state: str) -> None:
+            self._levels = (levels[:14] + [0.0] * 14)[:14]
+            self._peaks = (peaks[:14] + [0.0] * 14)[:14]
+            self._dj_state = dj_state
+            if not self._failed:
+                self.update()
+
+        def _fail(self, reason: str) -> None:
+            if self._failed:
+                return
+            self._failed = True
+            logger.warning("OpenGL spectrum shader unavailable; falling back to QPainter: %s", reason)
+            self._on_gl_failed()
+
+        def cleanup_gl(self) -> None:
+            prog = self._program
+            self._program = None
+            if prog is None:
+                return
+            try:
+                ctx = self.context()
+                if ctx is not None and ctx.isValid():
+                    self.makeCurrent()
+                    try:
+                        prog.release()
+                        prog.removeAllShaders()
+                    finally:
+                        self.doneCurrent()
+            except Exception as exc:
+                logger.debug("OpenGL cleanup skipped: %s", exc)
+
+        def initializeGL(self) -> None:
+            try:
+                ctx = self.context()
+                if ctx is None or not ctx.isValid():
+                    self._fail("invalid QOpenGLContext")
+                    return
+                prog = QOpenGLShaderProgram(self)
+                if not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _GL_VERTEX_SRC):
+                    self._fail(prog.log() or "vertex shader compile error")
+                    return
+                if not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _GL_FRAGMENT_SRC):
+                    self._fail(prog.log() or "fragment shader compile error")
+                    return
+                if not prog.link():
+                    self._fail(prog.log() or "shader link error")
+                    return
+                self._program = prog
+            except Exception as exc:
+                self._fail(str(exc))
+
+        def paintGL(self) -> None:
+            prog = self._program
+            if self._failed or prog is None:
+                return
+            try:
+                ctx = self.context()
+                if ctx is None or not ctx.isValid():
+                    self._fail("lost QOpenGLContext")
+                    return
+                funcs = ctx.functions()
+                funcs.glClearColor(self._c_bg[0], self._c_bg[1], self._c_bg[2], 1.0)
+                funcs.glClear(0x00004000)  # GL_COLOR_BUFFER_BIT
+                if not prog.bind():
+                    return
+                try:
+                    prog.setUniformValueArray("u_levels", self._levels)
+                    prog.setUniformValueArray("u_peaks", self._peaks)
+                    prog.setUniformValue("u_bg", *self._c_bg)
+                    prog.setUniformValue("u_low", *self._c_low)
+                    prog.setUniformValue("u_mid", *self._c_mid)
+                    prog.setUniformValue("u_high", *self._c_high)
+                    prog.setUniformValue("u_peak", *self._c_peak)
+                    prog.setUniformValue("u_accent", *self._c_accent)
+                    state_id = 1 if self._dj_state == "speaking" else (2 if self._dj_state == "thinking" else 0)
+                    prog.setUniformValue("u_state", state_id)
+                    loc = prog.attributeLocation("a_pos")
+                    if loc >= 0:
+                        import array as _array
+                        quad = _array.array("f", [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0])
+                        prog.enableAttributeArray(loc)
+                        prog.setAttributeArray(loc, quad.tobytes(), 2, 0)
+                        funcs.glDrawArrays(0x0005, 0, 4)  # GL_TRIANGLE_STRIP
+                        prog.disableAttributeArray(loc)
+                finally:
+                    prog.release()
+            except Exception as exc:
+                self._fail(str(exc))
+else:
+    _SpectrumGlCanvas = None  # type: ignore[assignment,misc]
 
 
 def set_widget_active(widget: QWidget, active: bool) -> None:
@@ -133,7 +373,14 @@ class DiamondLogoWidget(_SkinnedWidget):
 class StageVisualizerWidget(_SkinnedWidget):
     """Escenario retro estilo Winamp: reloj LCD + icono de estado + 14 barras a 60 FPS."""
 
-    def __init__(self, skin: Skin, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        skin: Skin,
+        parent: Optional[QWidget] = None,
+        *,
+        live_fft_enabled: bool = True,
+        gpu_shader_enabled: bool = False,
+    ) -> None:
         super().__init__(skin, parent)
         self._dj_state: str = "idle"
         self._is_paused: bool = False
@@ -147,13 +394,135 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._phase: float = 0.0
         self._scale: float = 1.0
         self._last_tick_mono: float = time.monotonic()
+        self._live_fft_enabled: bool = bool(live_fft_enabled)
+        self._gpu_shader_enabled: bool = bool(gpu_shader_enabled)
+        self._gl_failed: bool = False
+        self._gl_canvas: Optional[object] = None
+        self._spectrum_provider: Optional[Callable[[int], Optional[list[float]]]] = None
+        self._external_bands: Optional[list[float]] = None
+        self._using_live_fft: bool = False
         self._cache_colors(skin)
         self._cache_fonts()
         self.setFixedSize(124, 74)
+        self._sync_gl_canvas()
 
         self._timer = QTimer(self)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
+        self._sync_timer()
+
+    def _spectrum_rect(self) -> tuple[int, int, int, int]:
+        cw = max(80, self.width())
+        ch = max(48, self.height())
+        sx, sy = cw / 124.0, ch / 74.0
+        spec_x0, spec_y0 = int(6 * sx), int(32 * sy)
+        spec_w = int(112 * sx)
+        spec_h = max(16, ch - spec_y0 - int(6 * sy))
+        return spec_x0, spec_y0, spec_w, spec_h
+
+    def _on_gl_canvas_failed(self) -> None:
+        self._gl_failed = True
+        self._destroy_gl_canvas()
+        self.update()
+
+    def _destroy_gl_canvas(self) -> None:
+        canvas = self._gl_canvas
+        self._gl_canvas = None
+        if canvas is not None:
+            try:
+                canvas.cleanup_gl()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            canvas.hide()  # type: ignore[attr-defined]
+            canvas.setParent(None)  # type: ignore[attr-defined]
+            canvas.deleteLater()  # type: ignore[attr-defined]
+
+    def _sync_gl_canvas(self) -> None:
+        want_gl = self._gpu_shader_enabled and not self._gl_failed and _is_gl_platform_supported()
+        if not want_gl:
+            if self._gl_canvas is not None:
+                self._destroy_gl_canvas()
+            return
+        if self._gl_canvas is None and _SpectrumGlCanvas is not None:
+            try:
+                canvas = _SpectrumGlCanvas(self, on_gl_failed=self._on_gl_canvas_failed)
+                canvas.set_palette_colors(
+                    self._c_bg,
+                    self._c_low,
+                    self._c_mid,
+                    self._c_high,
+                    self._c_peak,
+                    self._c_lcd_acc,
+                )
+                self._gl_canvas = canvas
+            except Exception as exc:
+                logger.warning("Could not create QOpenGLWidget spectrum canvas; using QPainter: %s", exc)
+                self._gl_failed = True
+                self._gl_canvas = None
+                return
+        if self._gl_canvas is not None:
+            x0, y0, sw, sh = self._spectrum_rect()
+            self._gl_canvas.setGeometry(x0, y0, sw, sh)  # type: ignore[attr-defined]
+            self._gl_canvas.setVisible(self._window_visible and self.isVisible())  # type: ignore[attr-defined]
+            self._gl_canvas.update_spectrum(self._levels, self._peaks, self._dj_state)  # type: ignore[attr-defined]
+
+    def live_fft_enabled(self) -> bool:
+        return self._live_fft_enabled
+
+    def set_live_fft_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag != self._live_fft_enabled:
+            self._live_fft_enabled = flag
+            if not flag:
+                self._external_bands = None
+                self._using_live_fft = False
+            self._sync_timer()
+
+    def gpu_shader_enabled(self) -> bool:
+        return self._gpu_shader_enabled
+
+    def is_using_gpu_shader(self) -> bool:
+        return self._gl_canvas is not None and not self._gl_failed
+
+    def is_using_live_fft(self) -> bool:
+        return self._using_live_fft
+
+    def set_gpu_shader_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self._gpu_shader_enabled = flag
+        if flag:
+            # Allow retry when user explicitly re-enables on a supported desktop platform.
+            self._gl_failed = False
+        self._sync_gl_canvas()
+        self.update()
+
+    def set_spectrum_provider(self, provider: Optional[Callable[[int], Optional[list[float]]]]) -> None:
+        """Sets an optional callback returning live `0.0..1.0` bands or `None` for fallback."""
+        self._spectrum_provider = provider
+        if provider is None:
+            self._using_live_fft = False
+
+    def set_spectrum_bands(self, bands: Optional[Sequence[float]]) -> None:
+        """Feeds explicit normalized FFT bands (`0.0..1.0`); `None` reverts to simulated/provider."""
+        if bands is None:
+            self._external_bands = None
+            self._using_live_fft = False
+            return
+        cleaned: list[float] = []
+        for raw in list(bands)[: self._bars]:
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                val = 0.0
+            if not math.isfinite(val) or val < 0.0:
+                val = 0.0
+            elif val > 1.0:
+                val = 1.0
+            cleaned.append(val)
+        if len(cleaned) < self._bars:
+            cleaned.extend([0.0] * (self._bars - len(cleaned)))
+        self._external_bands = cleaned
+        self._using_live_fft = True
         self._sync_timer()
 
     def _cache_colors(self, skin: Skin) -> None:
@@ -165,7 +534,8 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._c_mid = QColor(skin.spectrum_mid)
         self._c_high = QColor(skin.spectrum_high)
         self._c_lcd_acc = QColor(skin.lcd_accent)
-        self._pen_peak = QPen(QColor(skin.spectrum_peak), 1)
+        self._c_peak = QColor(skin.spectrum_peak)
+        self._pen_peak = QPen(self._c_peak, 1)
 
     def _cache_fonts(self) -> None:
         lcd_font = self._skin.font_lcd or "Consolas"
@@ -176,12 +546,22 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._cache_colors(skin)
         self._skin = skin
         self._cache_fonts()
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_palette_colors(  # type: ignore[attr-defined]
+                self._c_bg,
+                self._c_low,
+                self._c_mid,
+                self._c_high,
+                self._c_peak,
+                self._c_lcd_acc,
+            )
         self.update()
 
     def set_scale(self, scale: float) -> None:
         self._scale = max(1.0, min(2.2, scale))
         self._cache_fonts()
         self.setFixedSize(int(round(124 * self._scale)), int(round(74 * self._scale)))
+        self._sync_gl_canvas()
         self.update()
 
     def set_playback(self, *, dj_state: str, is_paused: bool, position: float) -> None:
@@ -193,12 +573,16 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._dj_state = dj_state
         self._is_paused = is_paused
         self._position = position
+        if is_paused or dj_state not in ("playing", "speaking"):
+            self._using_live_fft = False
         self._sync_timer()
         if changed:
             self.update()
 
     def set_window_visible(self, visible: bool) -> None:
         self._window_visible = bool(visible)
+        if self._gl_canvas is not None:
+            self._gl_canvas.setVisible(self._window_visible and self.isVisible())  # type: ignore[attr-defined]
         self._sync_timer()
 
     def set_window_active(self, active: bool) -> None:
@@ -228,11 +612,35 @@ class StageVisualizerWidget(_SkinnedWidget):
 
     def hideEvent(self, event) -> None:
         self._timer.stop()
+        if self._gl_canvas is not None:
+            self._gl_canvas.hide()  # type: ignore[attr-defined]
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._sync_gl_canvas()
         self._sync_timer()
+
+    def _resolve_live_bands(self) -> Optional[list[float]]:
+        if not self._live_fft_enabled:
+            self._using_live_fft = False
+            return None
+        if self._external_bands is not None:
+            self._using_live_fft = True
+            return self._external_bands
+        if self._spectrum_provider is not None:
+            raw = self._spectrum_provider(self._bars)
+            if raw is not None and len(raw) > 0:
+                cleaned = [
+                    0.0 if (not math.isfinite(float(v)) or float(v) < 0.0) else min(1.0, float(v))
+                    for v in raw[: self._bars]
+                ]
+                if len(cleaned) < self._bars:
+                    cleaned.extend([0.0] * (self._bars - len(cleaned)))
+                self._using_live_fft = True
+                return cleaned
+        self._using_live_fft = False
+        return None
 
     def _tick(self) -> None:
         if not self._window_visible or not self.isVisible():
@@ -245,13 +653,19 @@ class StageVisualizerWidget(_SkinnedWidget):
         self._phase += 0.14 * step
         st = self._dj_state
         active = st in ("playing", "speaking", "thinking") and not self._is_paused
+        live_bands = self._resolve_live_bands() if (active and st in ("playing", "speaking")) else None
         dirty = active
         for i in range(self._bars):
-            if st == "thinking":
+            if live_bands is not None:
+                target = live_bands[i]
+                alpha = (0.45 if target >= self._levels[i] else 0.78) ** step
+                nxt = self._levels[i] * alpha + target * (1.0 - alpha)
+                self._levels[i] = 0.0 if (nxt < 0.001 and target == 0.0) else nxt
+            elif st == "thinking" and not self._is_paused:
                 target = 0.15 + 0.55 * (0.5 + 0.5 * math.sin(self._phase * 1.4 - i * 0.45))
                 alpha = 0.65 ** step
                 self._levels[i] = self._levels[i] * alpha + target * (1.0 - alpha)
-            elif st == "speaking":
+            elif st == "speaking" and not self._is_paused:
                 ctr = 1.0 - abs(i - self._bars / 2.0) / (self._bars / 2.0)
                 target = min(1.0, max(0.12, (0.35 + 0.65 * ctr) * random.uniform(0.55, 1.0)))
                 alpha = 0.6 ** step
@@ -273,6 +687,8 @@ class StageVisualizerWidget(_SkinnedWidget):
                 dirty = True
 
         if dirty:
+            if self._gl_canvas is not None:
+                self._gl_canvas.update_spectrum(self._levels, self._peaks, self._dj_state)  # type: ignore[attr-defined]
             self.update()
         else:
             self._timer.stop()
@@ -302,9 +718,11 @@ class StageVisualizerWidget(_SkinnedWidget):
                 _format_mmss(self._position),
             )
 
-            spec_x0, spec_y0 = int(6 * sx), int(32 * sy)
-            spec_w = int(112 * sx)
-            spec_h = max(16, ch - spec_y0 - int(6 * sy))
+            # Skip QPainter bars when the optional QOpenGLWidget canvas is active.
+            if self._gl_canvas is not None and not self._gl_failed and self._gl_canvas.isVisible():  # type: ignore[attr-defined]
+                return
+
+            spec_x0, spec_y0, spec_w, spec_h = self._spectrum_rect()
             bar_gap = 2
             bar_w = max(3, (spec_w - bar_gap * (self._bars - 1)) // self._bars)
             segments = 8

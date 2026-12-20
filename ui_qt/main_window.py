@@ -267,6 +267,8 @@ class TidalFastQtWindow(QMainWindow):
         initial_custom_voices: Optional[list[dict[str, str]]] = None,
         initial_language: Optional[str] = None,
         initial_close_to_tray: bool = True,
+        initial_visualizer_live_fft: bool = True,
+        initial_visualizer_gpu_shader: bool = False,
         enable_tray: bool = True,
     ) -> None:
         super().__init__()
@@ -276,6 +278,8 @@ class TidalFastQtWindow(QMainWindow):
         self.cb = callbacks
         self._closed = False
         self._close_to_tray = bool(initial_close_to_tray)
+        self._visualizer_live_fft = bool(initial_visualizer_live_fft)
+        self._visualizer_gpu_shader = bool(initial_visualizer_gpu_shader)
         self._force_quit = False
         self._last_qss: str = ""
 
@@ -454,6 +458,26 @@ class TidalFastQtWindow(QMainWindow):
         self._close_to_tray = bool(enabled)
         if notify and self.cb.on_close_to_tray_change is not None:
             self.cb.on_close_to_tray_change(self._close_to_tray)
+
+    def visualizer_live_fft(self) -> bool:
+        return self._visualizer_live_fft
+
+    def set_visualizer_live_fft(self, enabled: bool, *, notify: bool = True) -> None:
+        self._visualizer_live_fft = bool(enabled)
+        if hasattr(self, "dj_console"):
+            self.dj_console.stage.set_live_fft_enabled(self._visualizer_live_fft)
+        if notify and self.cb.on_visualizer_live_fft_change is not None:
+            self.cb.on_visualizer_live_fft_change(self._visualizer_live_fft)
+
+    def visualizer_gpu_shader(self) -> bool:
+        return self._visualizer_gpu_shader
+
+    def set_visualizer_gpu_shader(self, enabled: bool, *, notify: bool = True) -> None:
+        self._visualizer_gpu_shader = bool(enabled)
+        if hasattr(self, "dj_console"):
+            self.dj_console.stage.set_gpu_shader_enabled(self._visualizer_gpu_shader)
+        if notify and self.cb.on_visualizer_gpu_shader_change is not None:
+            self.cb.on_visualizer_gpu_shader_change(self._visualizer_gpu_shader)
 
     # ------------------------------------------------------------------
     # Construcción del Layout Qt
@@ -645,6 +669,8 @@ class TidalFastQtWindow(QMainWindow):
             initial_dj_volume=self._dj_volume,
             initial_eq_enabled=initial_eq_enabled,
             initial_eq_gains=initial_eq_gains,
+            initial_visualizer_live_fft=self._visualizer_live_fft,
+            initial_visualizer_gpu_shader=self._visualizer_gpu_shader,
         )
         self.dj_console.setMaximumWidth(620)
         self.lyrics_panel = LyricsPanelWidget(skin, parent=self.ai_dj_page)

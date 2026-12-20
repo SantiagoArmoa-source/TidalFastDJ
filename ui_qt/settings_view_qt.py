@@ -239,6 +239,7 @@ class SettingsViewWidget(QWidget):
             (self.gb_eq, "settings.eq_group"),
             (self.gb_language, "settings.language_group"),
             (self.gb_window_behavior, "settings.window_behavior_group"),
+            (self.gb_visualizer, "settings.visualizer_group"),
             (self.gb_skins, "settings.skins_group"),
             (self.gb_bg, "settings.bg_group"),
             (self.gb_cache, "settings.cache_group"),
@@ -278,6 +279,9 @@ class SettingsViewWidget(QWidget):
             (self.lbl_language, "settings.language_label"),
             (self.lbl_language_hint, "settings.language_hint"),
             (self.chk_close_to_tray, "settings.close_to_tray"),
+            (self.chk_visualizer_live_fft, "settings.visualizer_live_fft"),
+            (self.chk_visualizer_gpu_shader, "settings.visualizer_gpu_shader"),
+            (self.lbl_visualizer_hint, "settings.visualizer_hint"),
             (self.btn_reload_skins, "settings.skins_reload"),
             (self.btn_open_skins_dir, "settings.skins_open_dir"),
             (self.lbl_bg_current_title, "settings.bg_current_label"),
@@ -473,6 +477,10 @@ class SettingsViewWidget(QWidget):
         self.sync_language(data["language"] if isinstance(data.get("language"), str) else get_language())
         with _blocked_signals(self.chk_close_to_tray):
             self.chk_close_to_tray.setChecked(bool(data.get("close_to_tray", self._ui.close_to_tray())))
+        with _blocked_signals(self.chk_visualizer_live_fft):
+            self.chk_visualizer_live_fft.setChecked(bool(data.get("visualizer_live_fft", self._ui.visualizer_live_fft())))
+        with _blocked_signals(self.chk_visualizer_gpu_shader):
+            self.chk_visualizer_gpu_shader.setChecked(bool(data.get("visualizer_gpu_shader", self._ui.visualizer_gpu_shader())))
         self._sync_bg_controls()
 
         if "custom_voices" in data:

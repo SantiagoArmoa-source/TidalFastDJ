@@ -78,6 +78,8 @@ class DJConsoleWidget(QWidget):
         initial_dj_volume: float = 100.0,
         initial_eq_enabled: bool = True,
         initial_eq_gains: Optional[list[float]] = None,
+        initial_visualizer_live_fft: bool = True,
+        initial_visualizer_gpu_shader: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -131,7 +133,11 @@ class DJConsoleWidget(QWidget):
         d1_top = QHBoxLayout()
         d1_top.setSpacing(6)
 
-        self.stage = StageVisualizerWidget(skin)
+        self.stage = StageVisualizerWidget(
+            skin,
+            live_fft_enabled=initial_visualizer_live_fft,
+            gpu_shader_enabled=initial_visualizer_gpu_shader,
+        )
         d1_top.addWidget(self.stage, 0, Qt.AlignmentFlag.AlignTop)
 
         self.cover_label = QLabel("♪")

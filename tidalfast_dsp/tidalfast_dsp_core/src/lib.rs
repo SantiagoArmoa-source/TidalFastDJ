@@ -5,9 +5,14 @@
 
 pub mod bpm;
 pub mod energy;
+pub mod fft;
 
 pub use bpm::{estimate_bpm, MAX_BPM, MIN_BPM};
 pub use energy::{analyze_energy, EnergyAnalysis, DEFAULT_BUCKETS, SILENCE_THRESHOLD_RMS};
+pub use fft::{
+    compute_spectrum, fft_in_place, fft_magnitudes, hann_window, SpectrumProcessor,
+    DEFAULT_FFT_SIZE, DEFAULT_SPECTRUM_BANDS, MAX_SPECTRUM_BANDS,
+};
 
 /// Complete DSP analysis result for a decoded mono PCM buffer.
 #[derive(Debug, Clone, PartialEq)]

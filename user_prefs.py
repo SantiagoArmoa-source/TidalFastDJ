@@ -76,6 +76,8 @@ PUBLIC_PREF_KEYS: frozenset[str] = frozenset(
         "discord_rpc_enabled",
         "scrobble_listenbrainz_enabled",
         "scrobble_lastfm_enabled",
+        "visualizer_live_fft",
+        "visualizer_gpu_shader",
     }
 )
 
@@ -229,6 +231,8 @@ class UserPreferences:
         self.discord_rpc_enabled: bool = False
         self.scrobble_listenbrainz_enabled: bool = False
         self.scrobble_lastfm_enabled: bool = False
+        self.visualizer_live_fft: bool = True
+        self.visualizer_gpu_shader: bool = False
 
         self.load()
 
@@ -348,6 +352,10 @@ class UserPreferences:
                 self.scrobble_listenbrainz_enabled = raw["scrobble_listenbrainz_enabled"]
             if isinstance(raw.get("scrobble_lastfm_enabled"), bool):
                 self.scrobble_lastfm_enabled = raw["scrobble_lastfm_enabled"]
+            if isinstance(raw.get("visualizer_live_fft"), bool):
+                self.visualizer_live_fft = raw["visualizer_live_fft"]
+            if isinstance(raw.get("visualizer_gpu_shader"), bool):
+                self.visualizer_gpu_shader = raw["visualizer_gpu_shader"]
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
@@ -388,6 +396,8 @@ class UserPreferences:
             "discord_rpc_enabled": self.discord_rpc_enabled,
             "scrobble_listenbrainz_enabled": self.scrobble_listenbrainz_enabled,
             "scrobble_lastfm_enabled": self.scrobble_lastfm_enabled,
+            "visualizer_live_fft": self.visualizer_live_fft,
+            "visualizer_gpu_shader": self.visualizer_gpu_shader,
         }
 
     def get_device_profile(self, device_id: str) -> Optional[dict[str, Any]]:
@@ -536,6 +546,8 @@ class UserPreferences:
                     "discord_rpc_enabled",
                     "scrobble_listenbrainz_enabled",
                     "scrobble_lastfm_enabled",
+                    "visualizer_live_fft",
+                    "visualizer_gpu_shader",
                 ):
                     if isinstance(val, bool):
                         setattr(self, key, val)

@@ -29,6 +29,7 @@ from dj_memory import DJMemory
 from dj_session import CuratedBlock, DJSession
 from i18n import set_language as i18n_set_language, tr
 from integrations import IntegrationsManager
+from loopback_spectrum import LoopbackSpectrumReader, stop_global_loopback
 from lyrics_service import LyricsResult, LyricsService
 from skin_manager import SkinManager
 from tidal_engine import (
@@ -150,6 +151,7 @@ class TidalFastQtApp:
         self._lyrics_req_gen: int = 0
         self._stop_pending_until: float = 0.0
         self.windows_media = WindowsMediaController(on_command=self._handle_media_command)
+        self.loopback = LoopbackSpectrumReader(bands=14)
         self.lyrics = LyricsService()
         self.integrations = IntegrationsManager(
             discord_enabled=bool(getattr(self.prefs, "discord_rpc_enabled", False)),
@@ -193,6 +195,8 @@ class TidalFastQtApp:
             initial_custom_voices=list(self.prefs.custom_voices),
             initial_language=getattr(self.prefs, "language", "es"),
             initial_close_to_tray=getattr(self.prefs, "close_to_tray", True),
+            initial_visualizer_live_fft=bool(getattr(self.prefs, "visualizer_live_fft", True)),
+            initial_visualizer_gpu_shader=bool(getattr(self.prefs, "visualizer_gpu_shader", False)),
             callbacks=DesktopCallbacks(
                 on_start_or_vibe=self._handle_start_or_vibe,
                 on_change_vibe=self._handle_change_vibe,
@@ -272,9 +276,12 @@ class TidalFastQtApp:
                 on_scrobble_lastfm_toggle=self._handle_scrobble_lfm_toggle,
                 on_integrations_creds_saved=self._handle_integrations_creds_saved,
                 on_lyrics_panel_toggled=self._handle_lyrics_panel_toggled,
+                on_visualizer_live_fft_change=self._handle_visualizer_live_fft_change,
+                on_visualizer_gpu_shader_change=self._handle_visualizer_gpu_shader_change,
             ),
         )
 
+        self.ui.dj_console.stage.set_spectrum_provider(self._read_live_spectrum)
         self.ui.set_stats(self.memory.get_stats())
         self.ui.show()
         try:
@@ -445,9 +452,21 @@ class TidalFastQtApp:
         if st["paused"]:
             self.audio.resume()
 
+    def _reset_loopback(self) -> None:
+        loopback = getattr(self, "loopback", None)
+        if loopback is not None:
+            loopback.stop()
+            loopback.reset_failure()
+
+    def _stop_loopback(self) -> None:
+        loopback = getattr(self, "loopback", None)
+        if loopback is not None:
+            loopback.stop()
+
     def _handle_pause(self) -> None:
         if self._closing:
             return
+        self._stop_loopback()
         if self.session is not None:
             self._pool.submit(self.session.pause_playback)
             return
@@ -476,6 +495,7 @@ class TidalFastQtApp:
             self.audio.stop_music()
         self._active_track_meta = None
         self._stop_pending_until = time.monotonic() + 2.0
+        self._stop_loopback()
         self.windows_media.set_playback_state("stopped")
         self.integrations.on_stopped()
         if self._lyrics_panel_visible:
@@ -758,6 +778,28 @@ class TidalFastQtApp:
     def _handle_close_to_tray_change(self, enabled: bool) -> None:
         self.prefs.update(close_to_tray=bool(enabled), immediate=True)
 
+    def _read_live_spectrum(self, bands: int) -> Optional[list[float]]:
+        if (
+            self._closing
+            or not bool(getattr(self.prefs, "visualizer_live_fft", True))
+            or not self.ui.isVisible()
+            or self.ui.isMinimized()
+        ):
+            self.loopback.stop()
+            return None
+        return self.loopback.read_bands(bands)
+
+    def _handle_visualizer_live_fft_change(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self.prefs.update(visualizer_live_fft=flag, immediate=True)
+        if not flag:
+            self.loopback.stop()
+        else:
+            self.loopback.reset_failure()
+
+    def _handle_visualizer_gpu_shader_change(self, enabled: bool) -> None:
+        self.prefs.update(visualizer_gpu_shader=bool(enabled), immediate=True)
+
     def _handle_window_mode_change(self, mode: str) -> None:
         self.prefs.update(window_mode=mode, immediate=True)
 
@@ -795,6 +837,7 @@ class TidalFastQtApp:
                 immediate=False,
             )
             resolved = self.audio.set_audio_device(device_id)
+            self._reset_loopback()
             profile = self.prefs.get_device_profile(resolved) if resolved != prev_device else None
             if profile is not None:
                 # Orden seguro: wasapi_exclusive -> replaygain_mode -> eq_gains -> eq_enabled
@@ -844,6 +887,7 @@ class TidalFastQtApp:
             return
         try:
             state = self.audio.set_wasapi_exclusive(enabled)
+            self._reset_loopback()
             self.prefs.update(wasapi_exclusive=state, immediate=True)
             self._save_active_device_profile(immediate=True)
             self.ui.set_audio_output_state(self.audio.audio_device, state)
@@ -939,6 +983,8 @@ class TidalFastQtApp:
             "eq_gains": list(self.prefs.eq_gains),
             "language": getattr(self.prefs, "language", "es"),
             "close_to_tray": getattr(self.prefs, "close_to_tray", True),
+            "visualizer_live_fft": bool(getattr(self.prefs, "visualizer_live_fft", True)),
+            "visualizer_gpu_shader": bool(getattr(self.prefs, "visualizer_gpu_shader", False)),
             "sync_likes_to_tidal": bool(getattr(self.prefs, "sync_likes_to_tidal", False)),
             "dj_persona": getattr(self.prefs, "dj_persona", "warm_fm"),
             "dj_speech_frequency": getattr(self.prefs, "dj_speech_frequency", "per_block"),
@@ -1291,6 +1337,17 @@ class TidalFastQtApp:
             st = self.audio.get_status()
             is_playing = not st["idle"] and not st["paused"]
             is_paused = bool(st["paused"])
+            want_loopback = (
+                bool(getattr(self.prefs, "visualizer_live_fft", True))
+                and is_playing
+                and self.ui.isVisible()
+                and not self.ui.isMinimized()
+            )
+            if want_loopback:
+                if not self.loopback.is_running():
+                    self.loopback.start()
+            elif self.loopback.is_running():
+                self.loopback.stop()
             self.ui.set_playback_state(
                 position=st["position"],
                 duration=st["duration"],
@@ -1335,6 +1392,11 @@ class TidalFastQtApp:
             self._poll_timer.stop()
         except Exception:
             pass
+        try:
+            self._stop_loopback()
+            stop_global_loopback()
+        except Exception:
+            logger.debug("Error deteniendo loopback WASAPI al cerrar", exc_info=True)
         try:
             self.windows_media.close()
         except Exception:
