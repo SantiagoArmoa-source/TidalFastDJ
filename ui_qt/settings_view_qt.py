@@ -69,6 +69,7 @@ from ui_qt.settings_tabs import (
     sync_slider as _sync_slider,
 )
 from ui_qt.widgets_qt import make_button, set_widget_active
+from user_prefs import VALID_REPLAYGAIN_MODES, VALID_TRANSITION_FADE_MS
 from voice_engine import (
     AVAILABLE_VOICES,
     DEFAULT_VOICE_ID,
@@ -259,6 +260,8 @@ class SettingsViewWidget(QWidget):
             (self.chk_reload_qual, "settings.audio_reload_qual"),
             (self.lbl_audio_device, "settings.audio_device_label"),
             (self.chk_wasapi, "settings.audio_wasapi_excl"),
+            (self.lbl_replaygain, "settings.replaygain_label"),
+            (self.lbl_transition_fade, "settings.transition_fade_label"),
             (self.lbl_voice_rate, "settings.voice_rate_label"),
             (self.lbl_dj_vol_title, "settings.dj_vol_label"),
             (self.lbl_duck_title, "settings.duck_vol_label"),
@@ -328,6 +331,12 @@ class SettingsViewWidget(QWidget):
             self.refresh_stats()
 
         self._populate_quality_combo(str(self.cmb_quality.currentData() or self._ui.active_quality()))
+        self._populate_replaygain_combo(str(self.cmb_replaygain.currentData() or self._ui.active_replaygain_mode()))
+        self._update_replaygain_bypass_label(self.chk_wasapi.isChecked())
+        raw_fade = self.cmb_transition_fade.currentData()
+        self._populate_transition_fade_combo(
+            int(raw_fade) if raw_fade is not None else self._ui.active_transition_fade_ms()
+        )
         self.eq_widget.retranslate_ui()
         self.sync_language(get_language())
         self._retranslate_skin_descriptions()
@@ -421,8 +430,15 @@ class SettingsViewWidget(QWidget):
             self.chk_reload_qual.setChecked(self._ui.reload_on_quality())
 
         self._populate_devices(str(data.get("audio_device", self._ui.active_audio_device())))
+        is_excl = bool(data.get("wasapi_exclusive", self._ui.wasapi_exclusive()))
         with _blocked_signals(self.chk_wasapi):
-            self.chk_wasapi.setChecked(bool(data.get("wasapi_exclusive", self._ui.wasapi_exclusive())))
+            self.chk_wasapi.setChecked(is_excl)
+        self.sync_replaygain(
+            str(data.get("replaygain_mode", self._ui.active_replaygain_mode())),
+            is_excl,
+        )
+        raw_fade = data.get("transition_fade_ms", self._ui.active_transition_fade_ms())
+        self.sync_transition_fade(int(raw_fade) if not isinstance(raw_fade, bool) else 0)
         _select_combo(self.cmb_rate, str(data.get("voice_rate", "+4%")))
 
         _sync_slider(self.sld_dj_vol, self.lbl_dj_vol_val, int(round(float(self._ui.dj_volume() or 0.0))))
@@ -688,6 +704,47 @@ class SettingsViewWidget(QWidget):
                 self.cmb_quality.addItem(loc_lbl, qid)
         _select_combo(self.cmb_quality, active_qid)
 
+    def _populate_replaygain_combo(self, active_mode: str) -> None:
+        norm = (active_mode or "off").strip().lower()
+        with _blocked_signals(self.cmb_replaygain):
+            self.cmb_replaygain.clear()
+            for mode in VALID_REPLAYGAIN_MODES:
+                self.cmb_replaygain.addItem(tr(f"settings.replaygain_{mode}"), mode)
+        _select_combo(self.cmb_replaygain, norm, fallback_index=0)
+
+    def _populate_transition_fade_combo(self, active_ms: int) -> None:
+        with _blocked_signals(self.cmb_transition_fade):
+            self.cmb_transition_fade.clear()
+            for ms in VALID_TRANSITION_FADE_MS:
+                label = tr("settings.transition_fade_off") if ms == 0 else tr("settings.transition_fade_ms", ms=ms)
+                self.cmb_transition_fade.addItem(label, ms)
+        _select_combo(self.cmb_transition_fade, int(active_ms), fallback_index=0)
+
+    def _update_replaygain_bypass_label(self, exclusive: bool) -> None:
+        if exclusive:
+            self.lbl_replaygain_status.setText(tr("settings.replaygain_exclusive_active"))
+            self.lbl_replaygain_status.setVisible(True)
+        else:
+            self.lbl_replaygain_status.setText("")
+            self.lbl_replaygain_status.setVisible(False)
+
+    def _on_replaygain_combo_changed(self, _idx: int) -> None:
+        data = self.cmb_replaygain.currentData()
+        if data is not None:
+            self._ui._select_replaygain_live(str(data))
+
+    def _on_transition_fade_combo_changed(self, _idx: int) -> None:
+        data = self.cmb_transition_fade.currentData()
+        if data is not None:
+            self._ui._select_transition_fade_live(int(data))
+
+    def sync_replaygain(self, mode: str, exclusive: bool) -> None:
+        _select_combo(self.cmb_replaygain, (mode or "off").strip().lower(), fallback_index=0)
+        self._update_replaygain_bypass_label(bool(exclusive))
+
+    def sync_transition_fade(self, fade_ms: int) -> None:
+        _select_combo(self.cmb_transition_fade, int(fade_ms), fallback_index=0)
+
     def _populate_devices(self, active_id: str) -> None:
         devices = self._ui.get_audio_devices()
         with _blocked_signals(self.cmb_device):
@@ -728,6 +785,7 @@ class SettingsViewWidget(QWidget):
         _select_combo(self.cmb_device, device_id)
         with _blocked_signals(self.chk_wasapi):
             self.chk_wasapi.setChecked(bool(exclusive))
+        self._update_replaygain_bypass_label(bool(exclusive))
 
     def sync_dj_volume(self, value: float) -> None:
         _sync_slider(self.sld_dj_vol, self.lbl_dj_vol_val, int(round(max(0.0, min(100.0, float(value))))))

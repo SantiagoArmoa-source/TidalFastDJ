@@ -100,6 +100,8 @@ class DesktopCallbacks:
     on_unblock_artist: Optional[Callable[[str], int]] = None
     on_export_memory_json: Optional[Callable[[str], str]] = None
     on_import_memory_json: Optional[Callable[[str], int]] = None
+    on_replaygain_change: Optional[Callable[[str], None]] = None
+    on_transition_fade_change: Optional[Callable[[int], None]] = None
 
 
 def _format_mmss(seconds: float) -> str:

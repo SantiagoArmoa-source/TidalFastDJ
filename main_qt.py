@@ -124,6 +124,7 @@ class TidalFastQtApp:
             initial_voice_volume=self.prefs.dj_volume,
             initial_audio_device=self.prefs.audio_device,
             initial_wasapi_exclusive=self.prefs.wasapi_exclusive,
+            initial_replaygain_mode=self.prefs.replaygain_mode,
         )
         if any(abs(g) > 0.01 for g in self.prefs.eq_gains):
             self.audio.set_eq_gains(tuple(self.prefs.eq_gains))
@@ -171,6 +172,8 @@ class TidalFastQtApp:
             initial_window_mode=self.prefs.window_mode,
             initial_audio_device=self.audio.audio_device,
             initial_wasapi_exclusive=self.audio.wasapi_exclusive,
+            initial_replaygain_mode=self.audio.replaygain_mode,
+            initial_transition_fade_ms=self.prefs.transition_fade_ms,
             initial_custom_voices=list(self.prefs.custom_voices),
             initial_language=getattr(self.prefs, "language", "es"),
             initial_close_to_tray=getattr(self.prefs, "close_to_tray", True),
@@ -246,6 +249,8 @@ class TidalFastQtApp:
                 on_unblock_artist=self._handle_unblock_artist,
                 on_export_memory_json=self._handle_export_memory_json,
                 on_import_memory_json=self._handle_import_memory_json,
+                on_replaygain_change=self._handle_replaygain_change,
+                on_transition_fade_change=self._handle_transition_fade_change,
             ),
         )
 
@@ -310,6 +315,7 @@ class TidalFastQtApp:
                 sync_likes_to_tidal=bool(getattr(self.prefs, "sync_likes_to_tidal", False)),
                 dj_persona=getattr(self.prefs, "dj_persona", "warm_fm"),
                 dj_speech_frequency=getattr(self.prefs, "dj_speech_frequency", "per_block"),
+                transition_fade_ms=int(getattr(self.prefs, "transition_fade_ms", 0)),
                 on_state_change=self._on_session_state,
                 on_block_change=self._on_session_block,
                 on_track_change=self._on_session_track,
@@ -730,14 +736,68 @@ class TidalFastQtApp:
         except Exception:
             return [("auto", tr("bar.wasapi_auto"))]
 
+    def _save_active_device_profile(self, *, immediate: bool = False) -> None:
+        self.prefs.save_device_profile(
+            self.audio.audio_device,
+            eq_enabled=self.audio.eq_enabled,
+            eq_gains=self.audio.eq_gains,
+            wasapi_exclusive=self.audio.wasapi_exclusive,
+            replaygain_mode=self.audio.replaygain_mode,
+            immediate=immediate,
+        )
+
     def _handle_audio_device_change(self, device_id: str) -> None:
         if self._closing:
             return
         try:
+            prev_device = self.audio.audio_device
+            # Guardar perfil del dispositivo saliente antes de cambiar
+            self.prefs.save_device_profile(
+                prev_device,
+                eq_enabled=self.audio.eq_enabled,
+                eq_gains=self.audio.eq_gains,
+                wasapi_exclusive=self.audio.wasapi_exclusive,
+                replaygain_mode=self.audio.replaygain_mode,
+                immediate=False,
+            )
             resolved = self.audio.set_audio_device(device_id)
+            profile = self.prefs.get_device_profile(resolved) if resolved != prev_device else None
+            if profile is not None:
+                # Orden seguro: wasapi_exclusive -> replaygain_mode -> eq_gains -> eq_enabled
+                if "wasapi_exclusive" in profile:
+                    self.audio.set_wasapi_exclusive(bool(profile["wasapi_exclusive"]))
+                if "replaygain_mode" in profile:
+                    self.audio.set_replaygain_mode(str(profile["replaygain_mode"]))
+                if "eq_gains" in profile:
+                    self.audio.set_eq_gains(tuple(profile["eq_gains"]))
+                if "eq_enabled" in profile:
+                    self.audio.set_eq_enabled(bool(profile["eq_enabled"]))
+            else:
+                # Primera visita: conservar valores actuales y registrarlos como perfil inicial
+                self.prefs.save_device_profile(
+                    resolved,
+                    eq_enabled=self.audio.eq_enabled,
+                    eq_gains=self.audio.eq_gains,
+                    wasapi_exclusive=self.audio.wasapi_exclusive,
+                    replaygain_mode=self.audio.replaygain_mode,
+                    immediate=False,
+                )
+
+            self.prefs.update(
+                audio_device=resolved,
+                wasapi_exclusive=self.audio.wasapi_exclusive,
+                replaygain_mode=self.audio.replaygain_mode,
+                eq_enabled=self.audio.eq_enabled,
+                eq_gains=list(self.audio.eq_gains),
+                immediate=True,
+            )
             label = self.audio.get_audio_device_label(resolved)
-            self.prefs.update(audio_device=resolved, immediate=True)
             self.ui.set_audio_output_state(resolved, self.audio.wasapi_exclusive)
+            self.ui.set_audio_profile_state(
+                self.audio.replaygain_mode,
+                self.audio.eq_enabled,
+                list(self.audio.eq_gains),
+            )
             self.ui.set_dj_state(
                 self.session.state if self.session else "idle",
                 tr("status.output_set", label=label[:34]),
@@ -751,11 +811,44 @@ class TidalFastQtApp:
         try:
             state = self.audio.set_wasapi_exclusive(enabled)
             self.prefs.update(wasapi_exclusive=state, immediate=True)
+            self._save_active_device_profile(immediate=True)
             self.ui.set_audio_output_state(self.audio.audio_device, state)
-            msg = tr("status.wasapi_excl_on") if state else tr("status.wasapi_shared_on")
+            if state and self.audio.replaygain_mode != "off":
+                msg = tr("status.replaygain_bypassed")
+            else:
+                msg = tr("status.wasapi_excl_on") if state else tr("status.wasapi_shared_on")
             self.ui.set_dj_state(self.session.state if self.session else "idle", msg)
         except Exception as exc:
             self.ui.set_dj_state("error", f"Error WASAPI: {exc}")
+
+    def _handle_replaygain_change(self, mode: str) -> None:
+        if self._closing:
+            return
+        try:
+            applied = self.audio.set_replaygain_mode(mode)
+            self.prefs.update(replaygain_mode=applied, immediate=True)
+            self._save_active_device_profile(immediate=True)
+            self.ui.set_audio_profile_state(applied, self.audio.eq_enabled, list(self.audio.eq_gains))
+            msg = (
+                tr("status.replaygain_bypassed")
+                if self.audio.replaygain_bypassed
+                else tr("status.replaygain_set", mode=applied)
+            )
+            self.ui.set_dj_state(self.session.state if self.session else "idle", msg)
+        except Exception as exc:
+            self.ui.set_dj_state("error", f"Error ReplayGain: {exc}")
+
+    def _handle_transition_fade_change(self, fade_ms: int) -> None:
+        if self._closing:
+            return
+        self.prefs.update(transition_fade_ms=int(fade_ms), immediate=True)
+        applied = self.prefs.transition_fade_ms
+        if self.session is not None:
+            applied = self.session.set_transition_fade_ms(applied)
+        self.ui.set_dj_state(
+            self.session.state if self.session else "idle",
+            tr("status.transition_fade_set", ms=applied),
+        )
 
     def _handle_eq_band_change(self, band: int, gain: float) -> None:
         if not self._closing:
@@ -765,6 +858,7 @@ class TidalFastQtApp:
                 if 0 <= band < len(gains):
                     gains[band] = round(float(gain), 1)
                     self.prefs.update(eq_gains=gains, immediate=False)
+                    self._save_active_device_profile(immediate=False)
             except Exception:
                 pass
 
@@ -773,6 +867,7 @@ class TidalFastQtApp:
             try:
                 self.audio.set_eq_gains(gains)
                 self.prefs.update(eq_gains=list(gains), immediate=True)
+                self._save_active_device_profile(immediate=True)
             except Exception:
                 pass
 
@@ -781,6 +876,7 @@ class TidalFastQtApp:
             try:
                 self.audio.set_eq_enabled(enabled)
                 self.prefs.update(eq_enabled=enabled, immediate=True)
+                self._save_active_device_profile(immediate=True)
             except Exception:
                 pass
 
@@ -800,6 +896,9 @@ class TidalFastQtApp:
             "audio_quality": self.tidal.preferred_quality_name if self.tidal else self._preferred_quality,
             "audio_device": self.audio.audio_device,
             "wasapi_exclusive": self.audio.wasapi_exclusive,
+            "replaygain_mode": self.audio.replaygain_mode,
+            "transition_fade_ms": int(self.prefs.transition_fade_ms),
+            "device_profiles": dict(self.prefs.device_profiles),
             "bg_image_opacity": self.prefs.bg_image_opacity,
             "custom_voices": list(self.prefs.custom_voices),
             "eq_enabled": self.prefs.eq_enabled,

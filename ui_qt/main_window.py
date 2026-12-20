@@ -134,6 +134,7 @@ _BRIDGE_CONNECTIONS: tuple[tuple[str, str], ...] = (
     ("sig_show_search_results", "_on_show_search_results"),
     ("sig_center_message", "_on_center_message"),
     ("sig_audio_output_state", "_on_audio_output_state"),
+    ("sig_audio_profile_state", "_on_audio_profile_state"),
     ("sig_active_voice", "_on_active_voice"),
     ("sig_active_quality", "_on_active_quality"),
     ("sig_ai_model", "_on_ai_model"),
@@ -225,6 +226,7 @@ class UIBridge(QObject):
     sig_show_search_results = Signal(str, object)
     sig_center_message = Signal(str)
     sig_audio_output_state = Signal(str, bool)
+    sig_audio_profile_state = Signal(str, bool, object)
     sig_active_voice = Signal(str)
     sig_active_quality = Signal(str)
     sig_ai_model = Signal(str)
@@ -255,6 +257,8 @@ class TidalFastQtWindow(QMainWindow):
         initial_window_mode: str = "full",
         initial_audio_device: str = "auto",
         initial_wasapi_exclusive: bool = False,
+        initial_replaygain_mode: str = "off",
+        initial_transition_fade_ms: int = 0,
         initial_custom_voices: Optional[list[dict[str, str]]] = None,
         initial_language: Optional[str] = None,
         initial_close_to_tray: bool = True,
@@ -290,6 +294,8 @@ class TidalFastQtWindow(QMainWindow):
         self._active_quality = (initial_quality or "HI_RES_LOSSLESS").strip().upper()
         self._active_audio_device = (initial_audio_device or "auto").strip() or "auto"
         self._wasapi_exclusive = bool(initial_wasapi_exclusive)
+        self._replaygain_mode = (initial_replaygain_mode or "off").strip().lower()
+        self._transition_fade_ms = int(initial_transition_fade_ms)
         self._reload_on_quality = bool(initial_reload_on_quality)
 
         self._volume = max(0.0, min(100.0, float(initial_volume)))
@@ -383,6 +389,10 @@ class TidalFastQtWindow(QMainWindow):
     show_search_results = _make_bridge_emitter("sig_show_search_results")
     show_center_message = _make_bridge_emitter("sig_center_message")
     set_audio_output_state = _make_bridge_emitter("sig_audio_output_state", lambda d, ex: (d, bool(ex)))
+    set_audio_profile_state = _make_bridge_emitter(
+        "sig_audio_profile_state",
+        lambda rg, eq_on, eq_g: (str(rg or "off"), bool(eq_on), list(eq_g)),
+    )
     set_active_voice_label = _make_bridge_emitter("sig_active_voice")
     set_active_quality_label = _make_bridge_emitter("sig_active_quality")
     set_ai_model_label = _make_bridge_emitter("sig_ai_model", lambda lbl: (str(lbl or ""),))
@@ -1428,6 +1438,14 @@ class TidalFastQtWindow(QMainWindow):
             set_widget_active(b, self._wasapi_exclusive)
         self.settings_view.sync_audio_output(self._active_audio_device, self._wasapi_exclusive)
 
+    def _on_audio_profile_state(self, replaygain_mode: str, eq_enabled: bool, eq_gains: object) -> None:
+        self._replaygain_mode = (replaygain_mode or "off").strip().lower()
+        self.settings_view.sync_replaygain(self._replaygain_mode, self._wasapi_exclusive)
+        if isinstance(eq_gains, (list, tuple)) and len(eq_gains) == 10:
+            gains_list = list(eq_gains)
+            self.dj_console.eq_widget.sync_state(gains_list, bool(eq_enabled))
+            self.settings_view.eq_widget.sync_state(gains_list, bool(eq_enabled))
+
     def _on_active_voice(self, voice_id: str) -> None:
         self._active_voice = voice_id
         self.settings_view.sync_voice(voice_id)
@@ -1753,6 +1771,20 @@ class TidalFastQtWindow(QMainWindow):
         if self.cb.on_wasapi_exclusive_toggle is not None:
             self.cb.on_wasapi_exclusive_toggle(enabled)
 
+    def _select_replaygain_live(self, mode: str) -> None:
+        norm = (mode or "off").strip().lower()
+        self._replaygain_mode = norm
+        self.settings_view.sync_replaygain(norm, self._wasapi_exclusive)
+        if self.cb.on_replaygain_change is not None:
+            self.cb.on_replaygain_change(norm)
+
+    def _select_transition_fade_live(self, fade_ms: int) -> None:
+        val = int(fade_ms)
+        self._transition_fade_ms = val
+        self.settings_view.sync_transition_fade(val)
+        if self.cb.on_transition_fade_change is not None:
+            self.cb.on_transition_fade_change(val)
+
     def _select_skin_live(self, skin_id: str) -> None:
         skin = self.skins.select_skin(skin_id)
         self.apply_skin(skin)
@@ -1952,6 +1984,12 @@ class TidalFastQtWindow(QMainWindow):
 
     def wasapi_exclusive(self) -> bool:
         return self._wasapi_exclusive
+
+    def active_replaygain_mode(self) -> str:
+        return self._replaygain_mode
+
+    def active_transition_fade_ms(self) -> int:
+        return self._transition_fade_ms
 
     # ------------------------------------------------------------------
     # Cierre limpio

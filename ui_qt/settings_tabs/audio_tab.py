@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QCheckBox, QComboBox, QGroupBox, QLabel, QSlider, QVBoxLayout
 
 from i18n import tr
-from ui_qt.settings_tabs.common import make_grid, new_section_page, register_section
+from ui_qt.settings_tabs.common import make_grid, muted_label, new_section_page, register_section
 from ui_qt.widgets_qt import GraphicEqWidget, make_button
 from voice_engine import DUCK_VOLUME_MAX, DUCK_VOLUME_MIN
 
@@ -55,6 +55,24 @@ def build_audio_section(
     view.chk_wasapi = QCheckBox(tr("settings.audio_wasapi_excl"))
     view.chk_wasapi.toggled.connect(view._ui._on_wasapi_exclusive_toggled)
     grid.addWidget(view.chk_wasapi, 3, 0, 1, 3)
+
+    view.lbl_replaygain = QLabel(tr("settings.replaygain_label"))
+    view.cmb_replaygain = QComboBox()
+    view._populate_replaygain_combo(view._ui.active_replaygain_mode())
+    view.cmb_replaygain.currentIndexChanged.connect(view._on_replaygain_combo_changed)
+    grid.addWidget(view.lbl_replaygain, 4, 0)
+    grid.addWidget(view.cmb_replaygain, 4, 1, 1, 2)
+
+    view.lbl_replaygain_status = muted_label("", wrap=True)
+    grid.addWidget(view.lbl_replaygain_status, 5, 0, 1, 3)
+    view._update_replaygain_bypass_label(view._ui.wasapi_exclusive())
+
+    view.lbl_transition_fade = QLabel(tr("settings.transition_fade_label"))
+    view.cmb_transition_fade = QComboBox()
+    view._populate_transition_fade_combo(view._ui.active_transition_fade_ms())
+    view.cmb_transition_fade.currentIndexChanged.connect(view._on_transition_fade_combo_changed)
+    grid.addWidget(view.lbl_transition_fade, 6, 0)
+    grid.addWidget(view.cmb_transition_fade, 6, 1, 1, 2)
     lay.addWidget(view.gb_out)
 
     view.gb_dj = QGroupBox(tr("settings.dj_mix_group"))

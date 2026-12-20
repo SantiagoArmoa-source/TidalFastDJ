@@ -87,6 +87,7 @@ class DJSession:
         sync_likes_to_tidal: bool = False,
         dj_persona: str = DEFAULT_DJ_PERSONA,
         dj_speech_frequency: str = DEFAULT_DJ_SPEECH_FREQUENCY,
+        transition_fade_ms: int = 0,
         on_state_change: Optional[Callable[[str, str], None]] = None,
         on_block_change: Optional[Callable[[CuratedBlock, int], None]] = None,
         on_track_change: Optional[Callable[[StreamInfo, int, int], None]] = None,
@@ -123,6 +124,7 @@ class DJSession:
         self._auto_dj: bool = bool(auto_dj and brain is not None)
         self._dj_persona: str = normalize_dj_persona(dj_persona)
         self._dj_speech_frequency: str = normalize_dj_speech_frequency(dj_speech_frequency)
+        self._transition_fade_ms: int = self._normalize_transition_fade_ms(transition_fade_ms)
         self._tracks_since_speech: int = 0
         self._vibe_locked: bool = False
         self._active_prompt: str = ""
@@ -213,6 +215,46 @@ class DJSession:
             self._dj_speech_frequency = normalize_dj_speech_frequency(frequency)
             self._tracks_since_speech = 0
             return self._dj_speech_frequency
+
+    @staticmethod
+    def _normalize_transition_fade_ms(fade_ms: Any) -> int:
+        if isinstance(fade_ms, bool):
+            return 0
+        try:
+            val = int(fade_ms)
+        except (TypeError, ValueError):
+            return 0
+        return val if val in (0, 250, 500, 1000) else 0
+
+    @property
+    def transition_fade_ms(self) -> int:
+        with self._lock:
+            return self._transition_fade_ms
+
+    def set_transition_fade_ms(self, fade_ms: int) -> int:
+        norm = self._normalize_transition_fade_ms(fade_ms)
+        with self._lock:
+            self._transition_fade_ms = norm
+            return self._transition_fade_ms
+
+    def _play_music_with_optional_fade(
+        self,
+        source: str,
+        *,
+        is_dash: bool = False,
+        manifest_xml: Optional[str] = None,
+        fade_transition: bool = False,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        fade_ms = self.transition_fade_ms if fade_transition else 0
+
+        def _do_play() -> None:
+            self.audio.play_music(source, is_dash=is_dash, manifest_xml=manifest_xml)
+
+        if fade_ms > 0:
+            self.audio.fade_out_for_transition(fade_ms, on_faded=_do_play, cancel_check=cancel_check)
+        else:
+            _do_play()
 
     @property
     def auto_dj(self) -> bool:
@@ -463,18 +505,34 @@ class DJSession:
         self.voice.stop_speaking()
         self.invalidate_prefetch()
         self.clear_preload_cache()
-        try:
-            self.audio.stop_music()
-        except Exception:
-            pass
         with self._lock:
             self._play_request_seq += 1
+            stop_seq = self._play_request_seq
             self._block_generation += 1
             self._current_block = None
             self._current_index = -1
             self._current_stream = None
             self._active_prompt = ""
             self._manual_seed_context = ""
+            fade_ms = self._transition_fade_ms
+
+        def _do_stop() -> None:
+            try:
+                self.audio.stop_music()
+            except Exception:
+                pass
+
+        try:
+            if fade_ms > 0:
+                self.audio.fade_out_for_transition(
+                    fade_ms,
+                    on_faded=_do_stop,
+                    cancel_check=lambda: self._stop_event.is_set() or self._play_request_seq != stop_seq,
+                )
+            else:
+                _do_stop()
+        except Exception:
+            pass
         self._set_state("idle", "Sesión detenida · Presiona START DJ")
 
     def pause_playback(self) -> None:
@@ -539,7 +597,7 @@ class DJSession:
         self.voice.stop_speaking()
         self._evaluate_manual_skip(is_dislike=is_dislike)
 
-        if self._drain_manual_queue_if_any():
+        if self._drain_manual_queue_if_any(fade_transition=True):
             return
 
         with self._lock:
@@ -552,13 +610,13 @@ class DJSession:
             return
 
         if idx + 1 < len(block.tracks):
-            self._play_index_in_current_block(idx + 1)
+            self._play_index_in_current_block(idx + 1, fade_transition=True)
         elif self._trigger_end_of_block_sleep_if_armed():
             return
         elif not self.auto_dj:
             # En Modo Reproductor Puro (sin DJ), vuelve al primer tema de la playlist cargada
             if block.tracks:
-                self._play_index_in_current_block(0)
+                self._play_index_in_current_block(0, fade_transition=True)
         else:
             next_mode = "vibe_fijada" if self.vibe_locked else "continuidad"
             self._run_block_transition(mode=next_mode, use_prefetch=True)
@@ -583,7 +641,7 @@ class DJSession:
         if block is None or not 0 <= index < len(block.tracks):
             return
         self.voice.stop_speaking()
-        self._play_index_in_current_block(index)
+        self._play_index_in_current_block(index, fade_transition=True)
 
     # ------------------------------------------------------------------
     # Cola manual prioritaria (Play Next / Add to Queue)
@@ -636,7 +694,7 @@ class DJSession:
             self._emit_queue_change([])
         return count
 
-    def _drain_manual_queue_if_any(self) -> bool:
+    def _drain_manual_queue_if_any(self, *, fade_transition: bool = False) -> bool:
         """Reproduce la siguiente pista en cola manual sin mutar el bloque activo."""
         while True:
             with self._lock:
@@ -653,7 +711,15 @@ class DJSession:
             self._emit_queue_change(snapshot)
             self._set_state("thinking", f"Cola · Cargando {queued_track.artist} — {queued_track.title}...")
             try:
-                stream_info = self._resolve_and_play_track(queued_track.track_id)
+                stream_info = self._resolve_and_play_track(
+                    queued_track.track_id,
+                    fade_transition=fade_transition,
+                    cancel_check=lambda g=expected_gen, s=req_seq: (
+                        self._stop_event.is_set()
+                        or self._play_request_seq != s
+                        or self._block_generation != g
+                    ),
+                )
             except Exception as exc:
                 logger.warning("Saltando pista en cola no reproducible '%s': %s", queued_track.title, exc)
                 continue
@@ -1021,11 +1087,16 @@ class DJSession:
                 + ", ".join(seed_labels)
             )
 
-        self.audio.play_music(
+        self._play_music_with_optional_fade(
             stream_info.url,
             is_dash=stream_info.is_dash,
             manifest_xml=stream_info.manifest_xml,
+            fade_transition=True,
+            cancel_check=lambda s=req_seq: self._stop_event.is_set() or self._play_request_seq != s,
         )
+        with self._lock:
+            if self._stop_event.is_set() or self._play_request_seq != req_seq:
+                return
         self.memory.record_track_played(track.track_id, track.title, track.artist)
         self._emit_block_and_track(manual_block, stream_info, start_idx)
         self._emit_script(manual_block.script)
@@ -1068,33 +1139,62 @@ class DJSession:
             next_track = self._peek_next_track_unlocked()
         self._preloader.schedule(next_track)
 
-    def _resolve_and_play_track(self, track_id: int) -> StreamInfo:
-        """Reproduce usando el buffer RAM precargado si coincide, o fallback a streaming normal."""
+    def _resolve_and_play_track(
+        self,
+        track_id: int,
+        *,
+        fade_transition: bool = False,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> StreamInfo:
+        """Reproduce usando el buffer RAM precargado (directo o DASH) o fallback normal."""
         quality = str(getattr(self.tidal, "preferred_quality_name", ""))
         preloaded = self._preloader.consume(track_id, quality=quality)
         if preloaded is not None:
             try:
+                if preloaded.dash_segments and preloaded.stream_info.is_dash:
+                    rewritten_xml = self._stream_bridge.register_dash(preloaded)
+                    if rewritten_xml:
+                        self._play_music_with_optional_fade(
+                            preloaded.stream_info.url,
+                            is_dash=True,
+                            manifest_xml=rewritten_xml,
+                            fade_transition=fade_transition,
+                            cancel_check=cancel_check,
+                        )
+                        return preloaded.stream_info
                 if preloaded.buffer and not preloaded.stream_info.is_dash:
                     loopback_url = self._stream_bridge.register(preloaded)
-                    self.audio.play_music(loopback_url, is_dash=False, manifest_xml=None)
+                    self._play_music_with_optional_fade(
+                        loopback_url,
+                        is_dash=False,
+                        manifest_xml=None,
+                        fade_transition=fade_transition,
+                        cancel_check=cancel_check,
+                    )
                     return preloaded.stream_info
+                preloaded.clear_payload()
                 self._stream_bridge.clear_active()
-                self.audio.play_music(
+                self._play_music_with_optional_fade(
                     preloaded.stream_info.url,
                     is_dash=preloaded.stream_info.is_dash,
                     manifest_xml=preloaded.stream_info.manifest_xml,
+                    fade_transition=fade_transition,
+                    cancel_check=cancel_check,
                 )
                 return preloaded.stream_info
             except Exception as exc:
                 logger.debug("Fallback a streaming normal tras aviso en buffer RAM: %s", exc)
+                preloaded.clear_payload()
                 self._stream_bridge.clear_active()
 
         self._stream_bridge.clear_active()
         stream_info = self.tidal.get_track_stream(track_id)
-        self.audio.play_music(
+        self._play_music_with_optional_fade(
             stream_info.url,
             is_dash=stream_info.is_dash,
             manifest_xml=stream_info.manifest_xml,
+            fade_transition=fade_transition,
+            cancel_check=cancel_check,
         )
         return stream_info
 
@@ -1439,7 +1539,7 @@ class DJSession:
         if not self._stop_event.is_set() and still_current and self.audio.is_playing:
             self._set_state("playing", f"Sonando · {vibe_tag}")
 
-    def _play_index_in_current_block(self, index: int) -> None:
+    def _play_index_in_current_block(self, index: int, *, fade_transition: bool = False) -> None:
         with self._lock:
             block = self._current_block
             if block is None or not 0 <= index < len(block.tracks):
@@ -1459,7 +1559,15 @@ class DJSession:
             track = block.tracks[cur_idx]
             self._set_state("thinking", f"Cargando {track.artist} — {track.title}...")
             try:
-                stream_info = self._resolve_and_play_track(track.track_id)
+                stream_info = self._resolve_and_play_track(
+                    track.track_id,
+                    fade_transition=fade_transition,
+                    cancel_check=lambda g=expected_gen, s=req_seq: (
+                        self._stop_event.is_set()
+                        or self._play_request_seq != s
+                        or self._block_generation != g
+                    ),
+                )
                 with self._lock:
                     if (
                         self._stop_event.is_set()

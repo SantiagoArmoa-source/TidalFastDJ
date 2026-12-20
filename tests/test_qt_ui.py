@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1583,6 +1584,246 @@ class QtUIV2Tests(unittest.TestCase):
             win.set_language("es", notify=False)
             self._app.processEvents()
             self.assertEqual(sv.section_buttons["memory"].text(), i18n.tr("settings.tab_memory"))
+        finally:
+            i18n.set_language("es")
+            win.close()
+
+    def test_dash_mpd_ram_preload_rewrite_range_cancel_and_fallback(self) -> None:
+        import urllib.error
+        import urllib.request
+        import xml.etree.ElementTree as ET
+        from tidal_engine import StreamInfo
+        from track_preloader import (
+            InMemoryStreamBridge,
+            NextTrackPreloader,
+            parse_dash_manifest,
+            rewrite_dash_manifest_urls,
+        )
+
+        mpd_template = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT20S">'
+            '  <Period id="0">'
+            '    <AdaptationSet id="0" contentType="audio" mimeType="audio/flac">'
+            '      <Representation id="0" codecs="flac" bandwidth="1411200" audioSamplingRate="96000">'
+            '        <SegmentTemplate timescale="96000" startNumber="1"'
+            '          initialization="https://cdn.example.invalid/dash/init.mp4"'
+            '          media="https://cdn.example.invalid/dash/$Number$.mp4">'
+            '          <SegmentTimeline>'
+            '            <S d="384000" r="3"/>'
+            '            <S d="384000"/>'
+            '          </SegmentTimeline>'
+            '        </SegmentTemplate>'
+            '      </Representation>'
+            '    </AdaptationSet>'
+            '  </Period>'
+            '</MPD>'
+        )
+        seg_payloads = {
+            "https://cdn.example.invalid/dash/init.mp4": b"INIT" + b"\x01" * 4092,
+            "https://cdn.example.invalid/dash/1.mp4": b"SEG1" + b"\x02" * 8188,
+            "https://cdn.example.invalid/dash/2.mp4": b"SEG2" + b"\x03" * 8188,
+            "https://cdn.example.invalid/dash/3.mp4": b"SEG3" + b"\x04" * 8188,
+            "https://cdn.example.invalid/dash/4.mp4": b"SEG4" + b"\x05" * 8188,
+            "https://cdn.example.invalid/dash/5.mp4": b"SEG5" + b"\x06" * 8188,
+        }
+
+        class _FakeDashResp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self.status_code = 200
+                self.headers = {"Content-Type": "audio/mp4", "Content-Length": str(len(data))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, chunk_size: int = 65536):
+                for off in range(0, len(self._data), chunk_size):
+                    yield self._data[off : off + chunk_size]
+
+        def _fake_get(url: str, headers=None, stream=True, timeout=None):
+            return _FakeDashResp(seg_payloads[url])
+
+        # XML inválido, DOCTYPE/ENTITY y r="-1" deben rechazarse con fallback limpio
+        self.assertIsNone(parse_dash_manifest("<MPD><broken"))
+        self.assertIsNone(parse_dash_manifest('<!DOCTYPE foo [<!ENTITY xxe "bar">]><MPD/>'))
+        self.assertIsNone(
+            parse_dash_manifest(
+                '<MPD><Period><AdaptationSet contentType="audio"><Representation id="0">'
+                '<SegmentTemplate timescale="48000" initialization="https://a/i.mp4" media="https://a/$Number$.mp4">'
+                '<SegmentTimeline><S d="48000" r="-1"/></SegmentTimeline>'
+                '</SegmentTemplate></Representation></AdaptationSet></Period></MPD>'
+            )
+        )
+
+        # SegmentList + BaseURL
+        mpd_list = (
+            '<MPD><BaseURL>https://cdn.example.invalid/list/</BaseURL>'
+            '<Period><AdaptationSet contentType="audio"><Representation id="0">'
+            '<SegmentList timescale="48000" duration="192000">'
+            '<Initialization sourceURL="init.mp4"/>'
+            '<SegmentURL media="s1.mp4"/><SegmentURL media="s2.mp4"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>'
+        )
+        list_plan = parse_dash_manifest(mpd_list, target_seconds=4.0)
+        self.assertIsNotNone(list_plan)
+        assert list_plan is not None
+        self.assertEqual(list_plan.init_url, "https://cdn.example.invalid/list/init.mp4")
+        self.assertEqual(list_plan.all_media_urls[1], "https://cdn.example.invalid/list/s2.mp4")
+        rewritten_list = rewrite_dash_manifest_urls(
+            mpd_list, list_plan, {"init": "http://127.0.0.1:9999/dash/t/init", "seg_0": "http://127.0.0.1:9999/dash/t/seg_0"}
+        )
+        self.assertIsNotNone(rewritten_list)
+        assert rewritten_list is not None
+        self.assertIn("http://127.0.0.1:9999/dash/t/init", rewritten_list)
+        self.assertIn("http://127.0.0.1:9999/dash/t/seg_0", rewritten_list)
+        self.assertIn("<BaseURL>https://cdn.example.invalid/list/</BaseURL>", rewritten_list)
+        self.assertIn('media="s2.mp4"', rewritten_list)
+
+        track = TrackMetadata(901, "HiRes Track", "Artist", "Album", 20, None, audio_quality="HI_RES_LOSSLESS")
+        stream = StreamInfo(
+            url="data:application/dash+xml;base64,AAAA",
+            is_dash=True,
+            manifest_xml=mpd_template,
+            mime_type="application/dash+xml",
+            audio_quality="HI_RES_LOSSLESS",
+            bit_depth=24,
+            sample_rate=96000,
+            metadata=track,
+        )
+
+        # Cap de RAM estricto: init (4KB) + seg_0 (8KB) + seg_1 (8KB) = 20KB <= 64KB,
+        # usar max_bytes mínimo permitido (64KB) y verificar que ningún segmento parcial se almacene
+        with tempfile.TemporaryDirectory() as tmp:
+            before_files = set(Path(tmp).rglob("*"))
+            preloader = NextTrackPreloader(
+                stream_resolver=lambda _tid: stream,
+                quality_getter=lambda: "HI_RES_LOSSLESS",
+                delay_seconds=0.0,
+                target_seconds=10.0,
+                max_bytes=64 * 1024,
+            )
+            bridge = InMemoryStreamBridge()
+            try:
+                with patch("track_preloader.requests.get", side_effect=_fake_get):
+                    preloader.schedule(track)
+                    self.assertTrue(_wait_until(self._app, lambda: preloader.get_stats()["state"] == "ready"))
+                    stats = preloader.get_stats()
+                    expected_bytes = 4096 + 3 * 8192
+                    self.assertEqual(stats["size_bytes"], expected_bytes)
+                    self.assertEqual(set(Path(tmp).rglob("*")), before_files)
+
+                    entry = preloader.consume(901, quality="HI_RES_LOSSLESS")
+                    self.assertIsNotNone(entry)
+                    assert entry is not None
+                    rewritten_xml = bridge.register_dash(entry)
+                    self.assertIsNotNone(rewritten_xml)
+                    assert rewritten_xml is not None
+                    self.assertIsNone(entry.dash_plan)
+
+                    # Validar que solo init + seg_0..2 apuntan a 127.0.0.1 y los restantes siguen en TIDAL
+                    root = ET.fromstring(rewritten_xml)
+                    ns = {"d": "urn:mpeg:dash:schema:mpd:2011"}
+                    init_el = root.find(".//d:Initialization", ns)
+                    seg_els = root.findall(".//d:SegmentURL", ns)
+                    self.assertIsNotNone(init_el)
+                    assert init_el is not None
+                    init_loop_url = init_el.attrib["sourceURL"]
+                    self.assertTrue(init_loop_url.startswith("http://127.0.0.1:"))
+                    self.assertEqual(len(seg_els), 5)
+                    self.assertTrue(seg_els[0].attrib["media"].startswith("http://127.0.0.1:"))
+                    self.assertTrue(seg_els[2].attrib["media"].startswith("http://127.0.0.1:"))
+                    self.assertEqual(seg_els[3].attrib["media"], "https://cdn.example.invalid/dash/4.mp4")
+                    self.assertEqual(seg_els[4].attrib["media"], "https://cdn.example.invalid/dash/5.mp4")
+
+                    # Servir segmento completo y con Range 206
+                    with urllib.request.urlopen(init_loop_url, timeout=5) as resp:
+                        self.assertEqual(resp.read(), seg_payloads["https://cdn.example.invalid/dash/init.mp4"])
+                    req = urllib.request.Request(seg_els[0].attrib["media"], headers={"Range": "bytes=0-3"})
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.read(), b"SEG1")
+
+                    # Safeguard 2: clear_active() libera de inmediato todos los bytes DASH en RAM
+                    bridge.clear_active()
+                    self.assertEqual(entry.size_bytes, 0)
+                    self.assertIsNone(entry.dash_segments)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(init_loop_url, timeout=5)
+                    self.assertEqual(ctx.exception.code, 404)
+
+                # Cancelación vía cancel_ev aborta sin almacenar segmentos
+                cancel_ev = threading.Event()
+                cancel_ev.set()
+                plan_c, segs_c = preloader._download_dash_segments_ram(mpd_template, gen=preloader._generation, cancel_ev=cancel_ev)
+                self.assertIsNone(plan_c)
+                self.assertIsNone(segs_c)
+            finally:
+                preloader.close()
+                bridge.close()
+
+    def test_phase2_audio_tab_replaygain_fade_blocked_signals_and_i18n(self) -> None:
+        from ui_qt.main_window import TidalFastQtWindow
+
+        # Paridad exacta de claves ES/EN en i18n.py
+        es_keys = set(i18n.TRANSLATIONS["es"].keys())
+        en_keys = set(i18n.TRANSLATIONS["en"].keys())
+        self.assertEqual(es_keys, en_keys)
+
+        fired: list[object] = []
+        cb = _make_noop_callbacks()
+        cb.on_replaygain_change = lambda m: fired.append(("rg", m))
+        cb.on_transition_fade_change = lambda ms: fired.append(("fade", ms))
+        cb.on_wasapi_exclusive_toggle = lambda ex: fired.append(("excl", ex))
+        cb.on_get_settings_snapshot = lambda: {
+            "audio_device": "auto",
+            "wasapi_exclusive": True,
+            "replaygain_mode": "album",
+            "transition_fade_ms": 500,
+        }
+
+        win = TidalFastQtWindow(skin_manager=SkinManager(), callbacks=cb, enable_tray=False)
+        try:
+            win.show()
+            sv = win.settings_view
+            # refresh_from_snapshot sincroniza con _blocked_signals sin disparar callbacks
+            sv.refresh_from_snapshot()
+            self.assertEqual(sv.cmb_replaygain.currentData(), "album")
+            self.assertEqual(sv.cmb_transition_fade.currentData(), 500)
+            self.assertTrue(sv.chk_wasapi.isChecked())
+            self.assertFalse(sv.lbl_replaygain_status.isHidden())
+            self.assertEqual(sv.lbl_replaygain_status.text(), i18n.tr("settings.replaygain_exclusive_active"))
+            self.assertEqual(fired, [])
+
+            # Al salir de WASAPI Exclusivo, el aviso de bypass se oculta
+            win.set_audio_output_state("auto", False)
+            self._app.processEvents()
+            self.assertTrue(sv.lbl_replaygain_status.isHidden())
+            self.assertEqual(fired, [])
+
+            # Cambios de usuario sí emiten callbacks
+            sv.cmb_replaygain.setCurrentIndex(sv.cmb_replaygain.findData("track"))
+            sv.cmb_transition_fade.setCurrentIndex(sv.cmb_transition_fade.findData(1000))
+            self.assertIn(("rg", "track"), fired)
+            self.assertIn(("fade", 1000), fired)
+
+            # Retraducción en vivo ES <-> EN
+            win.set_audio_output_state("auto", True)
+            win.set_language("en", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.lbl_replaygain.text(), i18n.tr("settings.replaygain_label"))
+            self.assertEqual(sv.lbl_transition_fade.text(), i18n.tr("settings.transition_fade_label"))
+            self.assertEqual(sv.lbl_replaygain_status.text(), i18n.tr("settings.replaygain_exclusive_active"))
+            self.assertEqual(sv.cmb_replaygain.currentData(), "track")
+            self.assertEqual(sv.cmb_transition_fade.currentData(), 1000)
+
+            win.set_language("es", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.lbl_replaygain.text(), i18n.tr("settings.replaygain_label"))
+            self.assertEqual(sv.lbl_transition_fade.text(), i18n.tr("settings.transition_fade_label"))
         finally:
             i18n.set_language("es")
             win.close()

@@ -688,6 +688,253 @@ class AudioAndSessionTests(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_replaygain_mapping_and_wasapi_exclusive_bit_perfect_bypass(self) -> None:
+        fake_mpv = SimpleNamespace(MPV=_FakeMpvPlayer, MpvEventEndFile=SimpleNamespace(EOF=0))
+        with tempfile.TemporaryDirectory() as tmp:
+            mp3 = Path(tmp) / "voice.mp3"
+            mp3.write_bytes(b"ID3test")
+            with patch("audio_engine._import_mpv", return_value=fake_mpv):
+                eng = AudioEngine(
+                    initial_volume=90.0,
+                    initial_wasapi_exclusive=False,
+                    initial_replaygain_mode="track",
+                )
+                try:
+                    self.assertEqual(eng.replaygain_mode, "track")
+                    self.assertEqual(eng.music_player.replaygain, "track")
+                    self.assertFalse(eng.replaygain_bypassed)
+
+                    eng.set_replaygain_mode("album")
+                    self.assertEqual(eng.music_player.replaygain, "album")
+
+                    # Activar WASAPI Exclusivo fuerza replaygain="no" (Bit-Perfect)
+                    eng.set_wasapi_exclusive(True)
+                    self.assertEqual(eng.music_player.replaygain, "no")
+                    self.assertTrue(eng.replaygain_bypassed)
+                    self.assertTrue(eng.get_status()["replaygain_bypassed"])
+
+                    # Cambiar modo en exclusivo conserva la preferencia pero sigue en "no"
+                    eng.set_replaygain_mode("track")
+                    self.assertEqual(eng.replaygain_mode, "track")
+                    self.assertEqual(eng.music_player.replaygain, "no")
+
+                    # Durante duck_and_speak con liberación temporal de exclusivo, replaygain sigue en "no"
+                    seen_rg_during_duck: list[str] = []
+
+                    def _spy_play(_src: str) -> None:
+                        seen_rg_during_duck.append(eng.music_player.replaygain)
+                        eng._voice_finished.set()
+
+                    eng.voice_player.play = _spy_play
+                    with patch("audio_engine.time.sleep", return_value=None):
+                        eng.duck_and_speak(mp3, fade_down_seconds=0.0, fade_up_seconds=0.0)
+                    self.assertEqual(seen_rg_during_duck, ["no"])
+                    self.assertEqual(eng.music_player.replaygain, "no")
+
+                    # Salir de exclusivo restaura el modo configurado
+                    eng.set_wasapi_exclusive(False)
+                    self.assertEqual(eng.music_player.replaygain, "track")
+                    self.assertFalse(eng.replaygain_bypassed)
+
+                    eng.set_replaygain_mode("off")
+                    self.assertEqual(eng.music_player.replaygain, "no")
+                finally:
+                    eng.close()
+
+    def test_transition_fade_out_order_restore_and_skip_guards(self) -> None:
+        eng = AudioEngine.__new__(AudioEngine)
+        eng._state_lock = threading.Lock()
+        eng._closed = False
+        eng._is_ducking = False
+        eng._base_volume = 82.0
+        eng.music_player = MagicMock()
+        eng.music_player.volume = 82.0
+        eng.music_player.idle_active = False
+        eng.music_player.pause = False
+
+        # Safeguard 1: on_faded() corre con volumen en 0.0 ANTES de restaurar _base_volume
+        observed_vols: list[float] = []
+        with patch("audio_engine.time.sleep", return_value=None):
+            ok = eng.fade_out_for_transition(
+                250,
+                on_faded=lambda: observed_vols.append(float(eng.music_player.volume)),
+            )
+        self.assertTrue(ok)
+        self.assertEqual(observed_vols, [0.0])
+        self.assertEqual(eng.music_player.volume, 82.0)
+
+        # Si on_faded lanza excepción, _base_volume igual se restaura
+        def _boom() -> None:
+            raise RuntimeError("switch failed")
+
+        with patch("audio_engine.time.sleep", return_value=None):
+            with self.assertRaises(RuntimeError):
+                eng.fade_out_for_transition(250, on_faded=_boom)
+        self.assertEqual(eng.music_player.volume, 82.0)
+
+        # Con _is_ducking=True omite el fade y NO pisa el volumen ducked
+        eng._is_ducking = True
+        eng.music_player.volume = 18.0
+        called_while_duck = []
+        ok_duck = eng.fade_out_for_transition(250, on_faded=lambda: called_while_duck.append(True))
+        self.assertFalse(ok_duck)
+        self.assertEqual(called_while_duck, [True])
+        self.assertEqual(eng.music_player.volume, 18.0)
+
+        # Con cancel_check aborta sin llamar on_faded y restaura _base_volume
+        eng._is_ducking = False
+        eng.music_player.volume = 82.0
+        n_checks = {"c": 0}
+
+        def _cancel() -> bool:
+            n_checks["c"] += 1
+            return n_checks["c"] >= 3
+
+        called_cancel = []
+        with patch("audio_engine.time.sleep", return_value=None):
+            ok_cancel = eng.fade_out_for_transition(
+                500,
+                on_faded=lambda: called_cancel.append(True),
+                cancel_check=_cancel,
+            )
+        self.assertFalse(ok_cancel)
+        self.assertEqual(called_cancel, [])
+        self.assertEqual(eng.music_player.volume, 82.0)
+
+        # Con _closed=True no hace nada y no llama on_faded
+        eng._closed = True
+        called_closed = []
+        self.assertFalse(eng.fade_out_for_transition(250, on_faded=lambda: called_closed.append(True)))
+        self.assertEqual(called_closed, [])
+
+    def test_dj_session_transition_fade_and_device_profile_switch_order(self) -> None:
+        import main_qt
+        import user_prefs
+
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.db") as mem:
+            tidal = MagicMock()
+            audio = MagicMock()
+            audio.is_playing = True
+            audio.get_status.return_value = {
+                "idle": False,
+                "paused": False,
+                "position": 10.0,
+                "duration": 180.0,
+                "time_remaining": 170.0,
+                "base_volume": 90.0,
+                "voice_volume": 100.0,
+            }
+            voice = MagicMock()
+            voice.muted = True
+            voice.voice_name = "es-AR-ElenaNeural"
+            voice.short_dj_name = "DJ Elena"
+            tr1 = TrackMetadata(1, "One", "A", "Alb", 180, None)
+            tr2 = TrackMetadata(2, "Two", "B", "Alb", 180, None)
+            tidal.get_track_stream.return_value = StreamInfo("https://2", False, None, "audio/flac", "LOSSLESS", 16, 44100, tr2)
+
+            fade_calls: list[int] = []
+
+            def _fake_fade(ms, *, on_faded=None, cancel_check=None):
+                fade_calls.append(ms)
+                if on_faded is not None:
+                    on_faded()
+                return True
+
+            audio.fade_out_for_transition.side_effect = _fake_fade
+
+            sess = dj_session.DJSession(
+                tidal=tidal,
+                audio=audio,
+                memory=mem,
+                brain=None,
+                voice=voice,
+                auto_dj=False,
+                transition_fade_ms=500,
+            )
+            try:
+                sess._current_block = dj_session.CuratedBlock("Mix", "MIX", "p", "Hi", [tr1, tr2], None, "inicio")
+                sess._current_index = 0
+                sess.next_track()
+                audio.play_music.assert_called_once()
+                self.assertEqual(fade_calls, [500])
+
+                sess.stop_session()
+                audio.stop_music.assert_called_once()
+                self.assertEqual(fade_calls, [500, 500])
+            finally:
+                sess.shutdown()
+
+            # Verificar orden seguro de aplicación de device_profiles en main_qt._handle_audio_device_change
+            pfile = Path(tmp) / "prefs.json"
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            prefs.save_device_profile(
+                "wasapi/dac",
+                eq_enabled=False,
+                eq_gains=[3.0] * 10,
+                wasapi_exclusive=True,
+                replaygain_mode="album",
+                immediate=True,
+            )
+            call_order: list[tuple[str, Any]] = []
+            app_ctrl = main_qt.TidalFastQtApp.__new__(main_qt.TidalFastQtApp)
+            app_ctrl._closing = False
+            app_ctrl.prefs = prefs
+            app_ctrl.session = None
+            app_ctrl.ui = MagicMock()
+            fake_audio = MagicMock()
+            fake_audio.audio_device = "auto"
+            fake_audio.wasapi_exclusive = False
+            fake_audio.replaygain_mode = "track"
+            fake_audio.eq_enabled = True
+            fake_audio.eq_gains = [0.0] * 10
+            fake_audio.get_audio_device_label.return_value = "USB DAC"
+
+            def _set_dev(d: str) -> str:
+                fake_audio.audio_device = d
+                return d
+
+            def _set_excl(v: bool) -> bool:
+                call_order.append(("wasapi_exclusive", v))
+                fake_audio.wasapi_exclusive = v
+                return v
+
+            def _set_rg(m: str) -> str:
+                call_order.append(("replaygain_mode", m))
+                fake_audio.replaygain_mode = m
+                return m
+
+            def _set_eq_g(g: tuple[float, ...]) -> None:
+                call_order.append(("eq_gains", list(g)))
+                fake_audio.eq_gains = list(g)
+
+            def _set_eq_e(e: bool) -> None:
+                call_order.append(("eq_enabled", e))
+                fake_audio.eq_enabled = e
+
+            fake_audio.set_audio_device.side_effect = _set_dev
+            fake_audio.set_wasapi_exclusive.side_effect = _set_excl
+            fake_audio.set_replaygain_mode.side_effect = _set_rg
+            fake_audio.set_eq_gains.side_effect = _set_eq_g
+            fake_audio.set_eq_enabled.side_effect = _set_eq_e
+            app_ctrl.audio = fake_audio
+
+            try:
+                app_ctrl._handle_audio_device_change("wasapi/dac")
+                self.assertEqual(
+                    [k for k, _ in call_order],
+                    ["wasapi_exclusive", "replaygain_mode", "eq_gains", "eq_enabled"],
+                )
+                # Perfil saliente ("auto") se guardó antes de cambiar
+                self.assertEqual(prefs.get_device_profile("auto")["replaygain_mode"], "track")
+                self.assertEqual(prefs.get_device_profile("auto")["wasapi_exclusive"], False)
+                # Dispositivo nuevo sin perfil previo: primera visita conserva estado actual y lo registra
+                app_ctrl._handle_audio_device_change("wasapi/headphones")
+                self.assertEqual(prefs.get_device_profile("wasapi/headphones")["replaygain_mode"], "album")
+                self.assertTrue(prefs.get_device_profile("wasapi/headphones")["wasapi_exclusive"])
+                app_ctrl.ui.set_audio_profile_state.assert_called()
+            finally:
+                prefs.close()
+
 
 if __name__ == "__main__":
     unittest.main()

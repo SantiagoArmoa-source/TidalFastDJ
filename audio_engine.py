@@ -29,6 +29,9 @@ EQ_FREQUENCIES: tuple[int, ...] = (60, 170, 310, 600, 1000, 3000, 6000, 12000, 1
 EQ_MIN_DB: float = -12.0
 EQ_MAX_DB: float = 12.0
 
+VALID_REPLAYGAIN_MODES: tuple[str, ...] = ("off", "track", "album")
+_REPLAYGAIN_MPV_MAP: dict[str, str] = {"off": "no", "track": "track", "album": "album"}
+
 _DLL_HANDLES: list[Any] = []
 
 
@@ -124,6 +127,7 @@ class AudioEngine:
         initial_voice_volume: float = 100.0,
         initial_audio_device: str = "auto",
         initial_wasapi_exclusive: bool = False,
+        initial_replaygain_mode: str = "off",
     ) -> None:
         self._mpv = _import_mpv()
         self._closed = False
@@ -139,6 +143,7 @@ class AudioEngine:
         self._is_ducking: bool = False
         self._audio_device: str = (initial_audio_device or "auto").strip() or "auto"
         self._wasapi_exclusive: bool = bool(initial_wasapi_exclusive)
+        self._replaygain_mode: str = self._normalize_replaygain_mode(initial_replaygain_mode)
 
         # Estado del ecualizador de 10 bandas
         self._eq_gains: list[float] = [0.0] * len(EQ_FREQUENCIES)
@@ -163,6 +168,8 @@ class AudioEngine:
         self.set_audio_device(self._audio_device)
         if self._wasapi_exclusive:
             self.set_wasapi_exclusive(True)
+        else:
+            self._apply_replaygain()
 
         @self.music_player.event_callback("end-file")
         def _on_music_end(event: Any) -> None:
@@ -258,6 +265,63 @@ class AudioEngine:
         with self._state_lock:
             return self._wasapi_exclusive
 
+    @property
+    def replaygain_mode(self) -> str:
+        with self._state_lock:
+            return self._replaygain_mode
+
+    @property
+    def replaygain_bypassed(self) -> bool:
+        with self._state_lock:
+            return self._wasapi_exclusive and self._replaygain_mode != "off"
+
+    @property
+    def eq_enabled(self) -> bool:
+        with self._state_lock:
+            return self._eq_enabled
+
+    @property
+    def eq_gains(self) -> list[float]:
+        with self._state_lock:
+            return list(self._eq_gains)
+
+    @staticmethod
+    def _normalize_replaygain_mode(mode: Any) -> str:
+        if isinstance(mode, str):
+            norm = mode.strip().lower()
+            if norm in VALID_REPLAYGAIN_MODES:
+                return norm
+        return "off"
+
+    @staticmethod
+    def _mpv_replaygain_value(mode: str) -> str:
+        return _REPLAYGAIN_MPV_MAP.get(mode, "no")
+
+    def _apply_replaygain(self) -> None:
+        with self._state_lock:
+            exclusive = self._wasapi_exclusive
+            mode = self._replaygain_mode
+        mpv_val = "no" if exclusive else self._mpv_replaygain_value(mode)
+        try:
+            self.music_player.replaygain = mpv_val
+        except Exception as exc:
+            logger.warning("No se pudo establecer replaygain=%s en libmpv: %s", mpv_val, exc)
+
+    def set_replaygain_mode(self, mode: str) -> str:
+        """Configura ReplayGain (`off`/`track`/`album`); fuerza `no` en WASAPI Exclusivo."""
+        self._ensure_open()
+        norm = self._normalize_replaygain_mode(mode)
+        with self._state_lock:
+            self._replaygain_mode = norm
+            exclusive = self._wasapi_exclusive
+        mpv_val = "no" if exclusive else self._mpv_replaygain_value(norm)
+        try:
+            self.music_player.replaygain = mpv_val
+        except Exception as exc:
+            logger.warning("No se pudo establecer replaygain=%s en libmpv: %s", mpv_val, exc)
+        logger.info("ReplayGain configurado: %s (libmpv=%s, exclusivo=%s)", norm, mpv_val, exclusive)
+        return norm
+
     def list_audio_devices(self) -> list[tuple[str, str]]:
         """Lista los dispositivos de salida WASAPI disponibles `(device_id, descripcion)`."""
         self._ensure_open()
@@ -327,6 +391,7 @@ class AudioEngine:
                 self.music_player.audio_exclusive = target
             except Exception as exc:
                 logger.warning("No se pudo cambiar audio_exclusive=%s: %s", target, exc)
+            self._apply_replaygain()
             self._reload_music_ao()
 
         logger.info("WASAPI Exclusivo (Bit-Perfect): %s", "ON" if target else "OFF")
@@ -462,6 +527,57 @@ class AudioEngine:
                     self.music_player.volume = self._base_volume
         return True
 
+    def fade_out_for_transition(
+        self,
+        fade_ms: int,
+        *,
+        on_faded: Optional[Callable[[], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Breve fade-out smoothstep para cambios de pista/stop.
+
+        Ejecuta `on_faded()` con el volumen atenuado antes de restaurar `_base_volume`
+        en `finally` para evitar picos audibles del tema saliente.
+        Omite la atenuación limpiamente si `fade_ms <= 0`, `_closed`, `_is_ducking` o idle/pausa.
+        """
+        def _aborted() -> bool:
+            with self._state_lock:
+                closed_or_ducking = self._closed or self._is_ducking
+            return closed_or_ducking or (cancel_check is not None and cancel_check())
+
+        duration_seconds = max(0.0, min(2.0, float(max(0, int(fade_ms))) / 1000.0))
+        with self._state_lock:
+            closed = self._closed
+            ducking = self._is_ducking
+            base_vol = self._base_volume
+            idle = bool(getattr(self.music_player, "idle_active", True))
+            paused = bool(getattr(self.music_player, "pause", False))
+            raw_now = self.music_player.volume
+            start_vol = float(raw_now) if raw_now is not None else base_vol
+
+        if closed:
+            return False
+        if cancel_check is not None and cancel_check():
+            return False
+
+        if duration_seconds <= 0.0 or ducking or idle or paused:
+            if on_faded is not None and not closed and not (cancel_check is not None and cancel_check()):
+                on_faded()
+            return False
+
+        steps = max(4, min(16, int(round(duration_seconds * 30.0))))
+        try:
+            self._ramp_music_volume(start_vol, 0.0, duration_seconds, steps=steps, cancel_check=_aborted)
+            if _aborted():
+                return False
+            if on_faded is not None:
+                on_faded()
+            return True
+        finally:
+            with self._state_lock:
+                if not self._closed and not self._is_ducking:
+                    self.music_player.volume = self._base_volume
+
     def stop_voice(self) -> None:
         """Corta instantáneamente la voz del DJ y libera cualquier ducking en curso."""
         with self._state_lock:
@@ -576,6 +692,8 @@ class AudioEngine:
             ducking = self._is_ducking
             eq_enabled = self._eq_enabled
             eq_gains = list(self._eq_gains)
+            rg_mode = self._replaygain_mode
+            rg_bypassed = self._wasapi_exclusive and self._replaygain_mode != "off"
         return {
             "paused": paused,
             "idle": idle,
@@ -588,6 +706,8 @@ class AudioEngine:
             "ducking": ducking,
             "eq_enabled": eq_enabled,
             "eq_gains": eq_gains,
+            "replaygain_mode": rg_mode,
+            "replaygain_bypassed": rg_bypassed,
         }
 
     # ------------------------------------------------------------------

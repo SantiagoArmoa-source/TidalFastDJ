@@ -242,6 +242,110 @@ class ConfigAndPrefsTests(unittest.TestCase):
             finally:
                 reloaded.close()
 
+    def test_user_prefs_replaygain_transition_fade_and_device_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "prefs_phase2.json"
+            # Archivo legacy sin campos de Fase 2 -> carga con defaults seguros
+            pfile.write_text(json.dumps({"audio_device": "auto", "eq_enabled": True}), encoding="utf-8")
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertEqual(prefs.replaygain_mode, "off")
+                self.assertEqual(prefs.transition_fade_ms, 0)
+                self.assertEqual(prefs.device_profiles, {})
+
+                # Valores inválidos se ignoran
+                prefs.update(
+                    immediate=True,
+                    replaygain_mode="loudness_max",
+                    transition_fade_ms=333,
+                )
+                self.assertEqual(prefs.replaygain_mode, "off")
+                self.assertEqual(prefs.transition_fade_ms, 0)
+                prefs.update(immediate=True, transition_fade_ms=True)
+                self.assertEqual(prefs.transition_fade_ms, 0)
+
+                # Valores válidos persisten y device_profiles guarda/clampa correctamente
+                prefs.update(immediate=True, replaygain_mode="ALBUM", transition_fade_ms=500)
+                self.assertEqual(prefs.replaygain_mode, "album")
+                self.assertEqual(prefs.transition_fade_ms, 500)
+
+                prefs.save_device_profile(
+                    "wasapi/{dac-1}",
+                    eq_enabled=False,
+                    eq_gains=[20.0, -20.0, 1.5, 0, 0, 0, 0, 0, 0, 0],
+                    wasapi_exclusive=True,
+                    replaygain_mode="track",
+                    immediate=True,
+                )
+                prof = prefs.get_device_profile("wasapi/{dac-1}")
+                self.assertIsNotNone(prof)
+                assert prof is not None
+                self.assertFalse(prof["eq_enabled"])
+                self.assertTrue(prof["wasapi_exclusive"])
+                self.assertEqual(prof["replaygain_mode"], "track")
+                self.assertEqual(prof["eq_gains"][0], 12.0)
+                self.assertEqual(prof["eq_gains"][1], -12.0)
+                self.assertIsNone(prefs.get_device_profile("wasapi/{missing}"))
+            finally:
+                prefs.close()
+
+            reloaded = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertEqual(reloaded.replaygain_mode, "album")
+                self.assertEqual(reloaded.transition_fade_ms, 500)
+                prof2 = reloaded.get_device_profile("wasapi/{dac-1}")
+                self.assertIsNotNone(prof2)
+                assert prof2 is not None
+                self.assertTrue(prof2["wasapi_exclusive"])
+                self.assertEqual(prof2["replaygain_mode"], "track")
+            finally:
+                reloaded.close()
+
+            # Resiliencia ante JSON malformado en device_profiles
+            bad_file = Path(tmp) / "prefs_corrupt_profiles.json"
+            bad_file.write_text(
+                json.dumps(
+                    {
+                        "replaygain_mode": 123,
+                        "transition_fade_ms": 9999,
+                        "device_profiles": {
+                            "   ": {"eq_enabled": True},
+                            "bad_entry": "not-a-dict",
+                            "partial_ok": {
+                                "eq_enabled": "yes",
+                                "eq_gains": [True, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                                "wasapi_exclusive": True,
+                                "replaygain_mode": "invalid",
+                            },
+                            "good_entry": {
+                                "eq_enabled": True,
+                                "eq_gains": [0.0] * 10,
+                                "wasapi_exclusive": False,
+                                "replaygain_mode": "track",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_prefs = user_prefs.UserPreferences(file_path=bad_file)
+            try:
+                self.assertEqual(bad_prefs.replaygain_mode, "off")
+                self.assertEqual(bad_prefs.transition_fade_ms, 0)
+                self.assertEqual(sorted(bad_prefs.device_profiles.keys()), ["good_entry", "partial_ok"])
+                self.assertEqual(bad_prefs.get_device_profile("partial_ok"), {"wasapi_exclusive": True})
+            finally:
+                bad_prefs.close()
+
+            # device_profiles no-dict (ej. lista) no debe romper la carga
+            list_file = Path(tmp) / "prefs_list_profiles.json"
+            list_file.write_text(json.dumps({"device_profiles": [1, 2, 3]}), encoding="utf-8")
+            list_prefs = user_prefs.UserPreferences(file_path=list_file)
+            try:
+                self.assertEqual(list_prefs.device_profiles, {})
+            finally:
+                list_prefs.close()
+
 
 if __name__ == "__main__":
     unittest.main()

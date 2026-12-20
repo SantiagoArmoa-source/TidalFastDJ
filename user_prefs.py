@@ -18,7 +18,7 @@ import math
 import re
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from config import BASE_DIR, atomic_write_text, settings
 from dj_brain import (
@@ -35,6 +35,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_PREFS_FILE: Path = BASE_DIR / "user_prefs.json"
 EQ_BAND_COUNT: int = 10
 VALID_AUDIO_QUALITIES: tuple[str, ...] = ("HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW")
+VALID_REPLAYGAIN_MODES: tuple[str, ...] = ("off", "track", "album")
+DEFAULT_REPLAYGAIN_MODE: str = "off"
+VALID_TRANSITION_FADE_MS: tuple[int, ...] = (0, 250, 500, 1000)
+DEFAULT_TRANSITION_FADE_MS: int = 0
 MIN_VOICE_RATE: int = -20
 MAX_VOICE_RATE: int = 30
 _VOICE_RATE_RE = re.compile(r"^([+-]\d+)%$")
@@ -66,6 +70,9 @@ PUBLIC_PREF_KEYS: frozenset[str] = frozenset(
         "sync_likes_to_tidal",
         "dj_persona",
         "dj_speech_frequency",
+        "replaygain_mode",
+        "transition_fade_ms",
+        "device_profiles",
     }
 )
 
@@ -103,6 +110,63 @@ def _validate_dj_speech_frequency(raw: Any) -> Optional[str]:
         return None
     norm = raw.strip().lower()
     return norm if norm in DJ_SPEECH_FREQUENCIES else None
+
+
+def _validate_replaygain_mode(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    return norm if norm in VALID_REPLAYGAIN_MODES else None
+
+
+def _validate_transition_fade_ms(raw: Any) -> Optional[int]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or not num.is_integer():
+        return None
+    ival = int(num)
+    return ival if ival in VALID_TRANSITION_FADE_MS else None
+
+
+def _sanitize_eq_gains(raw: Any) -> Optional[list[float]]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != EQ_BAND_COUNT:
+        return None
+    if any(isinstance(g, bool) for g in raw):
+        return None
+    try:
+        return [round(_clamp(float(g), -12.0, 12.0), 1) for g in raw]
+    except (TypeError, ValueError):
+        return None
+
+
+def _sanitize_device_profiles(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict[str, dict[str, Any]] = {}
+    for raw_dev_id, raw_prof in raw.items():
+        if not isinstance(raw_dev_id, str):
+            continue
+        dev_id = raw_dev_id.strip()
+        if not dev_id or not isinstance(raw_prof, dict):
+            continue
+        entry: dict[str, Any] = {}
+        if isinstance(raw_prof.get("eq_enabled"), bool):
+            entry["eq_enabled"] = raw_prof["eq_enabled"]
+        gains = _sanitize_eq_gains(raw_prof.get("eq_gains"))
+        if gains is not None:
+            entry["eq_gains"] = gains
+        if isinstance(raw_prof.get("wasapi_exclusive"), bool):
+            entry["wasapi_exclusive"] = raw_prof["wasapi_exclusive"]
+        rg = _validate_replaygain_mode(raw_prof.get("replaygain_mode"))
+        if rg is not None:
+            entry["replaygain_mode"] = rg
+        if entry:
+            clean[dev_id] = entry
+    return clean
 
 
 def _validate_voice_rate(raw: Any) -> Optional[str]:
@@ -156,6 +220,9 @@ class UserPreferences:
         self.sync_likes_to_tidal: bool = False
         self.dj_persona: str = DEFAULT_DJ_PERSONA
         self.dj_speech_frequency: str = DEFAULT_DJ_SPEECH_FREQUENCY
+        self.replaygain_mode: str = DEFAULT_REPLAYGAIN_MODE
+        self.transition_fade_ms: int = DEFAULT_TRANSITION_FADE_MS
+        self.device_profiles: dict[str, dict[str, Any]] = {}
 
         self.load()
 
@@ -218,13 +285,9 @@ class UserPreferences:
                 self.reload_on_quality_change = raw["reload_on_quality_change"]
             if isinstance(raw.get("eq_enabled"), bool):
                 self.eq_enabled = raw["eq_enabled"]
-            gains = raw.get("eq_gains")
-            if isinstance(gains, list) and len(gains) == EQ_BAND_COUNT:
-                if not any(isinstance(g, bool) for g in gains):
-                    try:
-                        self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in gains]
-                    except (TypeError, ValueError):
-                        pass
+            gains = _sanitize_eq_gains(raw.get("eq_gains"))
+            if gains is not None:
+                self.eq_gains = gains
             mode = raw.get("window_mode")
             if mode in ("full", "mini"):
                 self.window_mode = mode
@@ -261,6 +324,18 @@ class UserPreferences:
                 self.dj_speech_frequency = valid_freq
             elif "dj_speech_frequency" in raw:
                 self.dj_speech_frequency = DEFAULT_DJ_SPEECH_FREQUENCY
+            valid_rg = _validate_replaygain_mode(raw.get("replaygain_mode"))
+            if valid_rg is not None:
+                self.replaygain_mode = valid_rg
+            elif "replaygain_mode" in raw:
+                self.replaygain_mode = DEFAULT_REPLAYGAIN_MODE
+            valid_fade = _validate_transition_fade_ms(raw.get("transition_fade_ms"))
+            if valid_fade is not None:
+                self.transition_fade_ms = valid_fade
+            elif "transition_fade_ms" in raw:
+                self.transition_fade_ms = DEFAULT_TRANSITION_FADE_MS
+            if "device_profiles" in raw:
+                self.device_profiles = _sanitize_device_profiles(raw.get("device_profiles"))
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
@@ -289,7 +364,57 @@ class UserPreferences:
             "sync_likes_to_tidal": self.sync_likes_to_tidal,
             "dj_persona": self.dj_persona,
             "dj_speech_frequency": self.dj_speech_frequency,
+            "replaygain_mode": self.replaygain_mode,
+            "transition_fade_ms": int(self.transition_fade_ms),
+            "device_profiles": {
+                dev_id: {
+                    k: (list(v) if isinstance(v, list) else v)
+                    for k, v in prof.items()
+                }
+                for dev_id, prof in self.device_profiles.items()
+            },
         }
+
+    def get_device_profile(self, device_id: str) -> Optional[dict[str, Any]]:
+        """Devuelve una copia del perfil guardado para `device_id`, o `None` si no existe."""
+        key = (device_id or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            prof = self.device_profiles.get(key)
+            if not isinstance(prof, dict):
+                return None
+            return {k: (list(v) if isinstance(v, list) else v) for k, v in prof.items()}
+
+    def save_device_profile(
+        self,
+        device_id: str,
+        *,
+        eq_enabled: bool,
+        eq_gains: Sequence[float],
+        wasapi_exclusive: bool,
+        replaygain_mode: str = DEFAULT_REPLAYGAIN_MODE,
+        immediate: bool = True,
+    ) -> None:
+        """Guarda de forma validada el perfil de audio asociado a `device_id`."""
+        key = (device_id or "").strip()
+        if not key:
+            return
+        gains = _sanitize_eq_gains(list(eq_gains))
+        if gains is None:
+            gains = [0.0] * EQ_BAND_COUNT
+        rg = _validate_replaygain_mode(replaygain_mode) or DEFAULT_REPLAYGAIN_MODE
+        with self._lock:
+            self.device_profiles[key] = {
+                "eq_enabled": bool(eq_enabled),
+                "eq_gains": gains,
+                "wasapi_exclusive": bool(wasapi_exclusive),
+                "replaygain_mode": rg,
+            }
+        if immediate:
+            self.save_now()
+        else:
+            self._schedule_save()
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -334,15 +459,9 @@ class UserPreferences:
                         except (TypeError, ValueError):
                             logger.warning("Valor inválido para %s: %r", key, val)
                 elif key == "eq_gains":
-                    if (
-                        isinstance(val, (list, tuple))
-                        and len(val) == EQ_BAND_COUNT
-                        and not any(isinstance(g, bool) for g in val)
-                    ):
-                        try:
-                            self.eq_gains = [round(_clamp(float(g), -12.0, 12.0), 1) for g in val]
-                        except (TypeError, ValueError):
-                            logger.warning("Valores inválidos para eq_gains: %r", val)
+                    gains = _sanitize_eq_gains(val)
+                    if gains is not None:
+                        self.eq_gains = gains
                     else:
                         logger.warning("Valores inválidos para eq_gains: %r", val)
                 elif key == "audio_quality":
@@ -378,6 +497,16 @@ class UserPreferences:
                     valid_f = _validate_dj_speech_frequency(val)
                     if valid_f is not None:
                         self.dj_speech_frequency = valid_f
+                elif key == "replaygain_mode":
+                    valid_rg = _validate_replaygain_mode(val)
+                    if valid_rg is not None:
+                        self.replaygain_mode = valid_rg
+                elif key == "transition_fade_ms":
+                    valid_fade = _validate_transition_fade_ms(val)
+                    if valid_fade is not None:
+                        self.transition_fade_ms = valid_fade
+                elif key == "device_profiles":
+                    self.device_profiles = _sanitize_device_profiles(val)
                 elif key == "auto_dj":
                     if val is None or isinstance(val, bool):
                         self.auto_dj = val
