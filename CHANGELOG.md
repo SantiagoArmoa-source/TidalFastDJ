@@ -1,5 +1,15 @@
 # Changelog
 
+## [v1.0.3] - 2026-12-20
+
+### Novedades y Mejoras
+- **Cola manual, Sleep Timer y sincronización TIDAL:** cola manual (`Reproducir siguiente` / `Agregar al final`), temporizador de apagado con fade-out gradual o al finalizar el bloque, guardado del bloque activo como playlist y sincronización opcional de favoritos (♥) con TIDAL.
+- **Personas DJ y memoria SQLite WAL:** migración de `DJMemory` a SQLite en modo WAL (`dj_memory.db`) con inspector, desbloqueo de pistas/artistas y exportación/importación JSON, junto con 4 personas de radio contextuales y frecuencia configurable de locución.
+- **Audio Hi-Fi y precarga MPEG-DASH en RAM:** perfiles por dispositivo de salida, ReplayGain con bypass automático en WASAPI Exclusivo (Bit-Perfect), fade de transición configurable y precarga en RAM de pistas directas y segmentos MPEG-DASH sin escritura en disco.
+- **Integraciones nativas y letras LRC:** integración con controles multimedia de Windows SMTC (`tidalfast_win.dll`), panel de letras sincronizadas LRC (`LRCLIB`), Discord Rich Presence y scrobbling opcional a ListenBrainz y Last.fm.
+- **Motor DSP en Rust (`tidalfast_dsp`) y visualizador GPU:** análisis en segundo plano de BPM, energía y `outro_cue_sec`, captura de espectro FFT en vivo vía WASAPI loopback y shader OpenGL opcional (bloom, reflejo y celdas LED SDF con fallback seguro a `QPainter`).
+- **Estabilidad y seguridad pre-release:** corrección de condiciones de carrera en sesión/monitoreo y debounce de EQ, refuerzo de guardas de cierre y atajos globales Qt, limpieza de claves legacy en `i18n.py` y actualización de `pyo3` a `0.30.1`.
+
 ## [v1.0.2] - 2026-12-15
 
 ### Novedades y Mejoras
