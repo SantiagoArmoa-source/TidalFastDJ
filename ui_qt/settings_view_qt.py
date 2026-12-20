@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -33,7 +34,16 @@ from PySide6.QtWidgets import (
 
 from cache_manager import CACHE_KEYS, CacheStats, clear_target, compute_stats, default_targets, format_size
 from config import normalize_gemini_model, refresh_settings, save_env_setting, settings
-from dj_brain import RECOMMENDED_GEMINI_MODELS, fetch_gemini_models, test_gemini_model
+from dj_brain import (
+    DEFAULT_DJ_PERSONA,
+    DEFAULT_DJ_SPEECH_FREQUENCY,
+    DJ_SPEECH_FREQUENCIES,
+    RECOMMENDED_GEMINI_MODELS,
+    VALID_DJ_PERSONAS,
+    fetch_gemini_models,
+    test_gemini_model,
+)
+from dj_memory import TIME_SLOTS
 from i18n import (
     get_language,
     localize_cache_label,
@@ -49,6 +59,7 @@ from ui_qt.settings_tabs import (
     build_appearance_section,
     build_audio_section,
     build_cache_section,
+    build_memory_section,
     build_voices_section,
     new_section_page as _new_section_page,
     rebuild_skins_grid as _rebuild_skins_grid_impl,
@@ -78,6 +89,7 @@ SETTINGS_SECTIONS: tuple[tuple[str, str], ...] = (
     ("appearance", "settings.tab_appearance"),
     ("cache", "settings.tab_cache"),
     ("voices", "settings.tab_voices"),
+    ("memory", "settings.tab_memory"),
 )
 
 _BUILTIN_VOICE_IDS: frozenset[str] = frozenset(vid.lower() for vid, _, _ in AVAILABLE_VOICES)
@@ -155,6 +167,7 @@ class SettingsViewWidget(QWidget):
         self._build_appearance_section()
         self._build_cache_section()
         self._build_voices_section()
+        self._build_memory_section()
 
         self.select_section("account", refresh=False)
 
@@ -197,6 +210,9 @@ class SettingsViewWidget(QWidget):
     def _build_voices_section(self) -> None:
         build_voices_section(self)
 
+    def _build_memory_section(self) -> None:
+        build_memory_section(self)
+
     # ------------------------------------------------------------------
     # Internacionalización en vivo (`retranslate_ui`)
     # ------------------------------------------------------------------
@@ -220,8 +236,12 @@ class SettingsViewWidget(QWidget):
             (self.gb_bg, "settings.bg_group"),
             (self.gb_cache, "settings.cache_group"),
             (self.gb_voices_active, "settings.voices_active_group"),
+            (self.gb_voices_persona, "settings.voices_persona_group"),
             (self.gb_voices_manual, "settings.voices_manual_group"),
             (self.gb_voices_cat, "settings.voices_catalog_group"),
+            (self.gb_mem_summary, "settings.memory_summary_group"),
+            (self.gb_mem_cooldowns, "settings.memory_cooldowns_group"),
+            (self.gb_mem_io, "settings.memory_io_group"),
         ):
             gb.setTitle(tr(key))
 
@@ -261,11 +281,18 @@ class SettingsViewWidget(QWidget):
             (self.lbl_voice_selected, "settings.voices_selected_label"),
             (self.btn_test_voice, "settings.voices_test"),
             (self.btn_remove_voice, "settings.voices_remove"),
+            (self.lbl_dj_persona, "settings.voices_persona_label"),
+            (self.lbl_dj_freq, "settings.voices_freq_label"),
             (self.lbl_voice_shortname, "settings.voices_shortname_label"),
             (self.lbl_voice_label_opt, "settings.voices_label_opt"),
             (self.btn_add_manual_voice, "settings.voices_add"),
             (self.btn_load_edge_voices, "settings.voices_load_catalog"),
             (self.btn_add_selected_voice, "settings.voices_add_selected"),
+            (self.lbl_mem_slot, "settings.memory_slot_label"),
+            (self.btn_mem_refresh, "settings.memory_refresh"),
+            (self.btn_mem_unblock, "settings.memory_unblock"),
+            (self.btn_mem_export, "settings.memory_export"),
+            (self.btn_mem_import, "settings.memory_import"),
         ):
             w.setText(tr(key))
 
@@ -319,6 +346,9 @@ class SettingsViewWidget(QWidget):
         else:
             self.lbl_edge_status.setText(tr("settings.voices_catalog_idle"))
 
+        self._retranslate_persona_and_memory_combos()
+        self.refresh_memory_panel()
+
     # ------------------------------------------------------------------
     # Navegación de sub-apartados y refresco de estado
     # ------------------------------------------------------------------
@@ -339,6 +369,8 @@ class SettingsViewWidget(QWidget):
             elif section_id == "appearance":
                 self.rebuild_skins_grid()
                 self._sync_bg_controls()
+            elif section_id == "memory":
+                self.refresh_memory_panel()
             elif section_id in ("account", "audio", "voices"):
                 self.refresh_from_snapshot()
 
@@ -409,6 +441,16 @@ class SettingsViewWidget(QWidget):
         if "custom_voices" in data:
             self._custom_voices = sanitize_custom_voices(data.get("custom_voices"))
         self._populate_voice_combo(str(data.get("voice_name", self._ui._active_voice or DEFAULT_VOICE_ID)))
+        _select_combo(
+            self.cmb_dj_persona,
+            str(data.get("dj_persona", DEFAULT_DJ_PERSONA)),
+            fallback_index=0,
+        )
+        _select_combo(
+            self.cmb_dj_speech_freq,
+            str(data.get("dj_speech_frequency", DEFAULT_DJ_SPEECH_FREQUENCY)),
+            fallback_index=0,
+        )
 
     def refresh_stats(self, snap: Optional[dict[str, Any]] = None) -> None:
         data = self._resolve_snapshot(snap)
@@ -982,6 +1024,171 @@ class SettingsViewWidget(QWidget):
         short = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
         if short:
             self.add_custom_voice(short)
+
+    # ------------------------------------------------------------------
+    # Persona, frecuencia del DJ y panel de Memoria / Cooldowns
+    # ------------------------------------------------------------------
+
+    def _retranslate_persona_and_memory_combos(self) -> None:
+        cur_p = str(self.cmb_dj_persona.currentData() or DEFAULT_DJ_PERSONA)
+        with _blocked_signals(self.cmb_dj_persona):
+            self.cmb_dj_persona.clear()
+            for p_id in VALID_DJ_PERSONAS:
+                self.cmb_dj_persona.addItem(tr(f"settings.persona_{p_id}"), p_id)
+        _select_combo(self.cmb_dj_persona, cur_p, fallback_index=0)
+
+        cur_f = str(self.cmb_dj_speech_freq.currentData() or DEFAULT_DJ_SPEECH_FREQUENCY)
+        with _blocked_signals(self.cmb_dj_speech_freq):
+            self.cmb_dj_speech_freq.clear()
+            for f_id in DJ_SPEECH_FREQUENCIES:
+                self.cmb_dj_speech_freq.addItem(tr(f"settings.freq_{f_id}"), f_id)
+        _select_combo(self.cmb_dj_speech_freq, cur_f, fallback_index=0)
+
+        cur_slot = str(self.cmb_mem_slot.currentData() or TIME_SLOTS[0])
+        with _blocked_signals(self.cmb_mem_slot):
+            self.cmb_mem_slot.clear()
+            for slot in TIME_SLOTS:
+                self.cmb_mem_slot.addItem(localize_time_slot(slot), slot)
+        _select_combo(self.cmb_mem_slot, cur_slot, fallback_index=0)
+
+    def _on_dj_persona_changed(self, _idx: int) -> None:
+        persona = str(self.cmb_dj_persona.currentData() or DEFAULT_DJ_PERSONA)
+        if self._ui.cb.on_dj_persona_change is not None:
+            self._ui.cb.on_dj_persona_change(persona)
+
+    def _on_dj_speech_freq_changed(self, _idx: int) -> None:
+        freq = str(self.cmb_dj_speech_freq.currentData() or DEFAULT_DJ_SPEECH_FREQUENCY)
+        if self._ui.cb.on_dj_speech_frequency_change is not None:
+            self._ui.cb.on_dj_speech_frequency_change(freq)
+
+    def refresh_memory_panel(self) -> None:
+        slot = str(self.cmb_mem_slot.currentData() or "")
+        cb = self._ui.cb.on_get_memory_inspector
+        payload: dict[str, Any] = {}
+        if cb is not None:
+            try:
+                raw = cb(slot or None)
+                if isinstance(raw, dict):
+                    payload = raw
+            except Exception as exc:
+                logger.debug("Inspector de memoria no disponible: %s", exc)
+
+        summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+        top_artists = [str(a[0]) if isinstance(a, (list, tuple)) else str(a) for a in summary.get("top_artists", [])[:5]]
+        top_vibes = [str(v[0]) if isinstance(v, (list, tuple)) else str(v) for v in summary.get("top_vibes", [])[:5]]
+        top_pillars = [str(p[0]) if isinstance(p, (list, tuple)) else str(p) for p in summary.get("top_pillars", [])[:5]]
+
+        if top_artists or top_vibes or top_pillars:
+            self.lbl_mem_summary.setText(
+                tr(
+                    "settings.memory_summary_body",
+                    slot=localize_time_slot(str(summary.get("slot") or slot or "manana")),
+                    artists=", ".join(top_artists) or "-",
+                    vibes=", ".join(top_vibes) or "-",
+                    pillars=", ".join(top_pillars) or "-",
+                )
+            )
+        else:
+            self.lbl_mem_summary.setText(tr("settings.memory_empty"))
+
+        cooldowns = payload.get("cooldowns") if isinstance(payload.get("cooldowns"), dict) else {}
+        tracks = cooldowns.get("tracks") if isinstance(cooldowns.get("tracks"), list) else []
+        artists = cooldowns.get("artists") if isinstance(cooldowns.get("artists"), list) else []
+
+        self.lst_mem_cooldowns.clear()
+        for item in tracks:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("track_id") or "").strip()
+            if not tid:
+                continue
+            hours = max(0, int(round(float(item.get("remaining_seconds", 0)) / 3600.0)))
+            label = tr(
+                "settings.memory_cooldown_track",
+                reason=str(item.get("reason") or "played"),
+                hours=hours,
+                artist=str(item.get("artist") or "?"),
+                title=str(item.get("title") or "?"),
+            )
+            li = QListWidgetItem(label)
+            li.setData(Qt.ItemDataRole.UserRole, ("track", tid, label))
+            self.lst_mem_cooldowns.addItem(li)
+
+        for item in artists:
+            if not isinstance(item, dict):
+                continue
+            art = str(item.get("artist") or "").strip()
+            if not art:
+                continue
+            hours = max(0, int(round(float(item.get("remaining_seconds", 0)) / 3600.0)))
+            label = tr(
+                "settings.memory_cooldown_artist",
+                reason=str(item.get("reason") or "recent_48h"),
+                hours=hours,
+                artist=art,
+            )
+            li = QListWidgetItem(label)
+            li.setData(Qt.ItemDataRole.UserRole, ("artist", art, label))
+            self.lst_mem_cooldowns.addItem(li)
+
+        if self.lst_mem_cooldowns.count() == 0:
+            self.lbl_mem_cooldown_status.setText(tr("settings.memory_cooldowns_empty"))
+        else:
+            self.lbl_mem_cooldown_status.setText("")
+
+    def _unblock_selected_cooldown(self) -> None:
+        item = self.lst_mem_cooldowns.currentItem()
+        if item is None:
+            self.lbl_mem_cooldown_status.setText(tr("settings.memory_select_first"))
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple) or len(data) < 3:
+            return
+        kind, key, label = data[0], str(data[1]), str(data[2])
+        count = 0
+        if kind == "track" and self._ui.cb.on_unblock_track is not None:
+            count = int(self._ui.cb.on_unblock_track(key) or 0)
+        elif kind == "artist" and self._ui.cb.on_unblock_artist is not None:
+            count = int(self._ui.cb.on_unblock_artist(key) or 0)
+        self.refresh_memory_panel()
+        self.lbl_mem_cooldown_status.setText(tr("settings.memory_unblocked", count=count, label=label))
+
+    def _open_export_memory_dialog(self) -> None:
+        dlg = QFileDialog(self, tr("settings.memory_export"), "dj_memory_backup.json", "JSON (*.json)")
+        dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dlg.setFileMode(QFileDialog.FileMode.AnyFile)
+        dlg.setDefaultSuffix("json")
+        dlg.fileSelected.connect(self._on_export_memory_selected)
+        self._mem_file_dialog = dlg
+        dlg.open()
+
+    def _on_export_memory_selected(self, path: str) -> None:
+        if not path or self._ui.cb.on_export_memory_json is None:
+            return
+        try:
+            out_path = self._ui.cb.on_export_memory_json(path)
+            self.lbl_mem_io_status.setText(tr("settings.memory_export_ok", path=out_path))
+        except Exception as exc:
+            self.lbl_mem_io_status.setText(tr("settings.memory_io_error", error=exc))
+
+    def _open_import_memory_dialog(self) -> None:
+        dlg = QFileDialog(self, tr("settings.memory_import"), "", "JSON (*.json)")
+        dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
+        dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
+        dlg.fileSelected.connect(self._on_import_memory_selected)
+        self._mem_file_dialog = dlg
+        dlg.open()
+
+    def _on_import_memory_selected(self, path: str) -> None:
+        if not path or self._ui.cb.on_import_memory_json is None:
+            return
+        try:
+            dropped = int(self._ui.cb.on_import_memory_json(path) or 0)
+            self.lbl_mem_io_status.setText(tr("settings.memory_import_ok", dropped=dropped))
+            self.refresh_memory_panel()
+            self.refresh_stats()
+        except Exception as exc:
+            self.lbl_mem_io_status.setText(tr("settings.memory_io_error", error=exc))
 
     def close_resources(self) -> None:
         self._closed = True

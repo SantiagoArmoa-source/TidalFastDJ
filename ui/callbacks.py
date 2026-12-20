@@ -93,6 +93,13 @@ class DesktopCallbacks:
     on_sleep_timer_change: Optional[Callable[[str], None]] = None
     on_sync_likes_change: Optional[Callable[[bool], None]] = None
     on_save_block_playlist: Optional[Callable[[], None]] = None
+    on_dj_persona_change: Optional[Callable[[str], None]] = None
+    on_dj_speech_frequency_change: Optional[Callable[[str], None]] = None
+    on_get_memory_inspector: Optional[Callable[[Optional[str]], dict[str, Any]]] = None
+    on_unblock_track: Optional[Callable[[str], int]] = None
+    on_unblock_artist: Optional[Callable[[str], int]] = None
+    on_export_memory_json: Optional[Callable[[str], str]] = None
+    on_import_memory_json: Optional[Callable[[str], int]] = None
 
 
 def _format_mmss(seconds: float) -> str:

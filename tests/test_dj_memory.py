@@ -338,6 +338,42 @@ class DJMemoryTests(unittest.TestCase):
                 dst.save()
                 dst.close()
 
+    def test_cooldown_inspector_unblock_preserves_completed_and_slot_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "inspector.db"
+            with dj_memory.DJMemory(path=db_path) as mem:
+                mem.record_track_played(101, "Track A", "Artist One")
+                mem.record_track_completed(101, "Track A", "Artist One", pillar="sesion_inmersiva")
+                mem.record_early_skip(202, "Track B", "Artist Two", pillar="energia_y_pulso")
+                mem.record_like(303, "Track C", "Artist Three", vibe_tag="NIGHT DRIVE", pillar="sesion_inmersiva")
+
+                cd = mem.get_active_cooldowns()
+                track_ids = {t["track_id"] for t in cd["tracks"]}
+                artist_names = {a["artist"] for a in cd["artists"]}
+                self.assertIn("101", track_ids)
+                self.assertIn("202", track_ids)
+                self.assertIn("Artist One", artist_names)
+
+                # Unblock track 101: removes played/skipped rows, preserves completed row
+                removed_t = mem.unblock_track("101")
+                self.assertGreaterEqual(removed_t, 1)
+                self.assertNotIn("101", mem.get_excluded_track_ids())
+                completed_rows = mem._conn.execute(
+                    "SELECT COUNT(*) FROM track_events WHERE track_id = '101' AND kind = 'completed'"
+                ).fetchone()[0]
+                self.assertEqual(completed_rows, 1)
+
+                # Unblock artist Two
+                removed_a = mem.unblock_artist("Artist Two")
+                self.assertGreaterEqual(removed_a, 1)
+                self.assertNotIn("202", mem.get_excluded_track_ids())
+
+                slot = dj_memory.get_current_time_slot()
+                summary = mem.get_slot_summary(slot)
+                self.assertEqual(summary["slot"], slot)
+                self.assertTrue(any(name == "Artist Three" for name, _ in summary["top_artists"]))
+                self.assertTrue(any(p == "sesion_inmersiva" for p, _ in summary["top_pillars"]))
+
 
 if __name__ == "__main__":
     unittest.main()

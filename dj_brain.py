@@ -449,32 +449,135 @@ Strict rules for the JSON response:
 """
 
 
+def _resolve_persona_lang_bucket(voice_name: Optional[str], language: Optional[str] = None) -> str:
+    lang = (language or "").strip().lower()
+    v = (voice_name or "").strip().lower()
+    if lang.startswith("en") or (not lang and v.startswith("en")):
+        return "en"
+    if lang.startswith("es") or (not lang and (v.startswith("es") or "elena" in v or "dalia" in v or "elvira" in v)):
+        return "es"
+    return "pt"
+
+
+DEFAULT_DJ_PERSONA: str = "warm_fm"
+DEFAULT_DJ_SPEECH_FREQUENCY: str = "per_block"
+DJ_SPEECH_FREQUENCIES: tuple[str, ...] = (
+    "per_block",
+    "every_2_tracks",
+    "every_3_tracks",
+    "intro_only",
+)
+
+RADIO_PERSONAS: dict[str, dict[str, Any]] = {
+    "warm_fm": {
+        "max_words": 42,
+        "live_max_words": 35,
+        "style": {
+            "pt": "Tom de rádio FM caloroso, próximo e envolvente, conectando as faixas com naturalidade.",
+            "es": "Tono de radio FM cálido, cercano y envolvente, conectando las canciones con naturalidad.",
+            "en": "Warm, welcoming FM radio host tone that connects tracks smoothly and naturally.",
+        },
+    },
+    "minimalist": {
+        "max_words": 24,
+        "live_max_words": 20,
+        "style": {
+            "pt": "Estilo minimalista e direto: frases ultracurtas, elegantes e sem rodeios (máximo 24 palavras).",
+            "es": "Estilo minimalista y directo: frases ultracortas, elegantes y sin rodeos (máximo 24 palabras).",
+            "en": "Minimalist, understated style: crisp, ultra-short sentences with zero filler (max 24 words).",
+        },
+    },
+    "music_nerd": {
+        "max_words": 48,
+        "live_max_words": 40,
+        "style": {
+            "pt": "Curador melômano e detalhista: cite curiosidades reais de produção, álbum, época ou cena sem inventar dados.",
+            "es": "Curador melómano y detallista: aporta datos reales de producción, álbum, época o escena sin inventar hechos.",
+            "en": "Detail-oriented music nerd: share real production, album, era, or scene context without inventing facts.",
+        },
+    },
+    "energetic": {
+        "max_words": 38,
+        "live_max_words": 32,
+        "style": {
+            "pt": "Locutor vibrante e dinâmico: ritmo ágil, entusiasmo genuíno e transição com alto astral.",
+            "es": "Locutor vibrante y dinámico: ritmo ágil, entusiasmo genuino y transiciones con energía alta.",
+            "en": "High-energy, upbeat host: brisk pacing, genuine excitement, and punchy transitions.",
+        },
+    },
+}
+VALID_DJ_PERSONAS: tuple[str, ...] = tuple(RADIO_PERSONAS.keys())
+
+
+def normalize_dj_persona(raw: Optional[str]) -> str:
+    norm = (raw or "").strip().lower()
+    return norm if norm in RADIO_PERSONAS else DEFAULT_DJ_PERSONA
+
+
+def normalize_dj_speech_frequency(raw: Optional[str]) -> str:
+    norm = (raw or "").strip().lower()
+    return norm if norm in DJ_SPEECH_FREQUENCIES else DEFAULT_DJ_SPEECH_FREQUENCY
+
+
+def get_persona_word_limits(persona: Optional[str] = None) -> tuple[int, int]:
+    """Devuelve `(block_max_words, live_max_words)` para la persona activa."""
+    cfg = RADIO_PERSONAS[normalize_dj_persona(persona)]
+    return int(cfg["max_words"]), int(cfg["live_max_words"])
+
+
+def _apply_persona_style(
+    system_prompt: str,
+    *,
+    voice_name: Optional[str],
+    language: Optional[str],
+    persona: Optional[str],
+) -> str:
+    p_key = normalize_dj_persona(persona)
+    cfg = RADIO_PERSONAS[p_key]
+    bucket = _resolve_persona_lang_bucket(voice_name, language)
+    style_hint = cfg["style"].get(bucket) or cfg["style"]["en"]
+    max_w = int(cfg["max_words"])
+    if bucket == "en":
+        extra = f"\nPersona style ({p_key}): {style_hint} Keep `script` within {max_w} words."
+    elif bucket == "es":
+        extra = f"\nEstilo de persona ({p_key}): {style_hint} Mantén `script` en máximo {max_w} palabras."
+    else:
+        extra = f"\nEstilo de persona ({p_key}): {style_hint} Mantenha `script` em no máximo {max_w} palavras."
+    return f"{system_prompt}{extra}"
+
+
 def _resolve_voice_persona(
     voice_name: Optional[str],
     language: Optional[str] = None,
+    persona: Optional[str] = None,
 ) -> tuple[str, dict[str, str], str]:
-    """Devuelve `(system_prompt, greeting_hints, live_lang_hint)` acorde al idioma y voz activa."""
+    """Devuelve `(system_prompt, greeting_hints, live_lang_hint)` acorde al idioma, voz y persona."""
     lang = (language or "").strip().lower()
     v = (voice_name or "").strip().lower()
     if lang.startswith("en"):
-        return SYSTEM_PROMPT_CURATOR_EN, TIME_GREETING_HINTS_EN, "Speak in natural, warm English."
-    if lang.startswith("es"):
+        base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_EN, TIME_GREETING_HINTS_EN, "Speak in natural, warm English."
+    elif lang.startswith("es"):
         if v.startswith("es-ar") or "elena" in v:
-            return SYSTEM_PROMPT_CURATOR_ES_AR, TIME_GREETING_HINTS_ES, "Habla en español argentino natural."
-        if v.startswith("es-mx") or "dalia" in v:
-            return SYSTEM_PROMPT_CURATOR_ES_MX, TIME_GREETING_HINTS_ES, "Habla en español mexicano natural."
-        return SYSTEM_PROMPT_CURATOR_ES, TIME_GREETING_HINTS_ES, "Habla en español natural."
-    if not v or v.startswith("pt") or "francisca" in v or "thalita" in v:
-        return SYSTEM_PROMPT_CURATOR, TIME_GREETING_HINTS, ""
-    if v.startswith("es-ar") or "elena" in v:
-        return SYSTEM_PROMPT_CURATOR_ES_AR, TIME_GREETING_HINTS_ES, "Habla en español argentino natural."
-    if v.startswith("es-mx") or "dalia" in v:
-        return SYSTEM_PROMPT_CURATOR_ES_MX, TIME_GREETING_HINTS_ES, "Habla en español mexicano natural."
-    if v.startswith("es") or "elvira" in v:
-        return SYSTEM_PROMPT_CURATOR_ES, TIME_GREETING_HINTS_ES, "Habla en español natural."
-    if v.startswith("en"):
-        return SYSTEM_PROMPT_CURATOR_EN, TIME_GREETING_HINTS_EN, "Speak in natural, warm English."
-    return SYSTEM_PROMPT_CURATOR, TIME_GREETING_HINTS, ""
+            base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_ES_AR, TIME_GREETING_HINTS_ES, "Habla en español argentino natural."
+        elif v.startswith("es-mx") or "dalia" in v:
+            base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_ES_MX, TIME_GREETING_HINTS_ES, "Habla en español mexicano natural."
+        else:
+            base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_ES, TIME_GREETING_HINTS_ES, "Habla en español natural."
+    elif not v or v.startswith("pt") or "francisca" in v or "thalita" in v:
+        base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR, TIME_GREETING_HINTS, ""
+    elif v.startswith("es-ar") or "elena" in v:
+        base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_ES_AR, TIME_GREETING_HINTS_ES, "Habla en español argentino natural."
+    elif v.startswith("es-mx") or "dalia" in v:
+        base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_ES_MX, TIME_GREETING_HINTS_ES, "Habla en español mexicano natural."
+    elif v.startswith("es") or "elvira" in v:
+        base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_ES, TIME_GREETING_HINTS_ES, "Habla en español natural."
+    elif v.startswith("en"):
+        base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR_EN, TIME_GREETING_HINTS_EN, "Speak in natural, warm English."
+    else:
+        base_prompt, hints, live_hint = SYSTEM_PROMPT_CURATOR, TIME_GREETING_HINTS, ""
+    if persona is not None:
+        base_prompt = _apply_persona_style(base_prompt, voice_name=voice_name, language=language, persona=persona)
+    return base_prompt, hints, live_hint
 
 
 class BrainError(RuntimeError):
@@ -732,8 +835,10 @@ class DJBrain:
         blocked_artists: Iterable[str] = (),
         extra_played_labels: Iterable[str] = (),
         current_track_label: str = "",
+        next_track_label: str = "",
         voice_name: Optional[str] = None,
         language: Optional[str] = None,
+        persona: Optional[str] = None,
     ) -> tuple[CuratedBlockPlan, str]:
         """Genera un bloque curado completo y devuelve `(plan, pilar_elegido)`.
 
@@ -744,7 +849,11 @@ class DJBrain:
         pillar = self.select_pillar(mode=mode, time_slot=slot, has_user_prompt=has_prompt)
         requested_candidates = max(8, int(tracks_count) + CANDIDATE_BUFFER_EXTRA)
         eff_lang = language if language is not None else self.language
-        system_prompt, greeting_hints, _ = _resolve_voice_persona(voice_name, language=eff_lang)
+        eff_persona = normalize_dj_persona(persona)
+        block_max_words, _ = get_persona_word_limits(eff_persona)
+        system_prompt, greeting_hints, _ = _resolve_voice_persona(
+            voice_name, language=eff_lang, persona=eff_persona
+        )
 
         is_vibe_change = mode == "cambiar_vibe"
         if mode in ("pedido_manual", "vibe_fijada"):
@@ -837,6 +946,8 @@ class DJBrain:
 
         if current_track_label:
             prompt_parts.append(f"Tema sonando o recién terminado: {current_track_label}")
+        if (next_track_label or "").strip():
+            prompt_parts.append(f"Próximo tema previsto en cola: {next_track_label.strip()}")
 
         # Preservar orden de recencia en artistas bloqueados (sin ordenar alfabéticamente)
         blocked_list: list[str] = []
@@ -946,7 +1057,9 @@ class DJBrain:
             genre_family=(plan.genre_family or "").strip()[:70],
             vibe_title=plan.vibe_title.strip()[:60],
             vibe_tag=clean_tag,
-            script=_sanitize_tts_script(plan.script, max_words=42, voice_name=voice_name, language=eff_lang),
+            script=_sanitize_tts_script(
+                plan.script, max_words=block_max_words, voice_name=voice_name, language=eff_lang
+            ),
             tracks=[
                 TrackCandidate(artist=t.artist.strip(), title=t.title.strip())
                 for t in plan.tracks
@@ -960,22 +1073,50 @@ class DJBrain:
         *,
         current_track: str,
         vibe_title: str,
+        next_track: str = "",
+        album: str = "",
+        year: Optional[int | str] = None,
         user_prompt: str = "",
         voice_name: Optional[str] = None,
         language: Optional[str] = None,
+        persona: Optional[str] = None,
     ) -> str:
-        """Genera una intervención espontánea corta ('Hablar ahora', máx. 35 palabras)."""
+        """Genera una intervención espontánea corta ('Hablar ahora' / transición)."""
         slot = get_current_time_slot()
         eff_lang = language if language is not None else self.language
-        system_prompt, _, live_lang_hint = _resolve_voice_persona(voice_name, language=eff_lang)
-        msg = (
-            f"FRANJA: {slot}. Bloque actual: {vibe_title or 'Sesión en vivo'}. "
-            f"Tema sonando ahora: {current_track or 'música seleccionada'}. "
-            f"{('Mood del oyente: ' + user_prompt + '. ') if user_prompt else ''}"
-            f"{(live_lang_hint + ' ') if live_lang_hint else ''}"
-            "El oyente pidió que hables en vivo ahora: haz un comentario espontáneo, "
-            "cálido y con ritmo de 2 frases (máx. 35 palabras), sin anunciar cambio de canción."
+        eff_persona = normalize_dj_persona(persona)
+        _, live_max_words = get_persona_word_limits(eff_persona)
+        system_prompt, _, live_lang_hint = _resolve_voice_persona(
+            voice_name, language=eff_lang, persona=eff_persona
         )
+        ctx_parts: list[str] = [
+            f"FRANJA: {slot}. Bloque actual: {vibe_title or 'Sesión en vivo'}.",
+            f"Tema sonando ahora: {current_track or 'música seleccionada'}.",
+        ]
+        clean_album = (album or "").strip()
+        if clean_album:
+            ctx_parts.append(f"Álbum: {clean_album}.")
+        clean_year = str(year).strip() if year is not None else ""
+        if clean_year and clean_year.lower() != "none":
+            ctx_parts.append(f"Año: {clean_year}.")
+        clean_next = (next_track or "").strip()
+        if clean_next:
+            ctx_parts.append(f"Próximo tema: {clean_next}.")
+        if (user_prompt or "").strip():
+            ctx_parts.append(f"Mood del oyente: {user_prompt.strip()}.")
+        if live_lang_hint:
+            ctx_parts.append(live_lang_hint)
+        if clean_next:
+            ctx_parts.append(
+                f"Haz un comentario espontáneo, cálido y con ritmo de 1 a 2 frases (máx. {live_max_words} palabras) "
+                "conectando el momento actual o adelantando brevemente el próximo tema."
+            )
+        else:
+            ctx_parts.append(
+                f"El oyente pidió que hables en vivo ahora: haz un comentario espontáneo, "
+                f"cálido y con ritmo de 2 frases (máx. {live_max_words} palabras), sin anunciar cambio de canción."
+            )
+        msg = " ".join(ctx_parts)
         try:
             res = self._call_gemini_structured(
                 user_message=msg,
@@ -983,7 +1124,9 @@ class DJBrain:
                 temperature=0.9,
                 system_instruction=system_prompt,
             )
-            return _sanitize_tts_script(res.script, max_words=35, voice_name=voice_name, language=eff_lang)
+            return _sanitize_tts_script(
+                res.script, max_words=live_max_words, voice_name=voice_name, language=eff_lang
+            )
         except BrainError as exc:
             logger.warning("Intervención en vivo en fallback local (%s).", exc)
             if (eff_lang or "").startswith("en"):

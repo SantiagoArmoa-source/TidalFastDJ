@@ -486,6 +486,55 @@ class DJBrainTests(unittest.TestCase):
             with brain._lock:
                 self.assertTrue(brain.fallback_active)
 
+    def test_live_intervention_context_and_personas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with dj_memory.DJMemory(path=Path(tmp) / "mem.db") as mem:
+                brain = dj_brain.DJBrain(mem, api_key="test-key")
+
+                captured: list[tuple[str, str]] = []
+
+                def fake_call(*, user_message, schema, temperature, system_instruction):
+                    captured.append((user_message, system_instruction))
+                    return dj_brain.LiveShoutout(script="One two three four five six seven eight nine ten.")
+
+                with patch.object(brain, "_call_gemini_structured", side_effect=fake_call):
+                    out_rich = brain.generate_live_intervention(
+                        current_track="Daft Punk - Voyager",
+                        vibe_title="French Touch",
+                        next_track="Justice - Genesis",
+                        album="Discovery",
+                        year=2001,
+                        language="en",
+                        persona="music_nerd",
+                    )
+                    out_min = brain.generate_live_intervention(
+                        current_track="M83 - Outro",
+                        vibe_title="Ambient",
+                        next_track="",
+                        album="",
+                        year=None,
+                        language="es",
+                        persona="minimalist",
+                    )
+
+                self.assertIn("Discovery", captured[0][0])
+                self.assertIn("2001", captured[0][0])
+                self.assertIn("Justice - Genesis", captured[0][0])
+                self.assertIn("music_nerd", captured[0][1])
+                self.assertIn("ten", out_rich.lower())
+
+                self.assertNotIn("Álbum:", captured[1][0])
+                self.assertNotIn("Año:", captured[1][0])
+                self.assertNotIn("Próximo tema:", captured[1][0])
+                self.assertIn("minimalist", captured[1][1])
+                self.assertTrue(len(out_min.split()) <= 20)
+
+        for p_id in ("warm_fm", "minimalist", "music_nerd", "energetic"):
+            self.assertIn(p_id, dj_brain.RADIO_PERSONAS)
+            block_w, live_w = dj_brain.get_persona_word_limits(p_id)
+            self.assertGreater(block_w, 0)
+            self.assertGreater(live_w, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

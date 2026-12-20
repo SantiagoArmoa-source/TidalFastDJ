@@ -239,6 +239,13 @@ class TidalFastQtApp:
                 on_sleep_timer_change=self._handle_sleep_timer_change,
                 on_sync_likes_change=self._handle_sync_likes_change,
                 on_save_block_playlist=self._handle_save_block_playlist,
+                on_dj_persona_change=self._handle_dj_persona_change,
+                on_dj_speech_frequency_change=self._handle_dj_speech_frequency_change,
+                on_get_memory_inspector=self._handle_get_memory_inspector,
+                on_unblock_track=self._handle_unblock_track,
+                on_unblock_artist=self._handle_unblock_artist,
+                on_export_memory_json=self._handle_export_memory_json,
+                on_import_memory_json=self._handle_import_memory_json,
             ),
         )
 
@@ -301,6 +308,8 @@ class TidalFastQtApp:
                 tracks_per_block=self.prefs.tracks_per_block,
                 auto_dj=auto_dj_default,
                 sync_likes_to_tidal=bool(getattr(self.prefs, "sync_likes_to_tidal", False)),
+                dj_persona=getattr(self.prefs, "dj_persona", "warm_fm"),
+                dj_speech_frequency=getattr(self.prefs, "dj_speech_frequency", "per_block"),
                 on_state_change=self._on_session_state,
                 on_block_change=self._on_session_block,
                 on_track_change=self._on_session_track,
@@ -570,6 +579,40 @@ class TidalFastQtApp:
         if self.session is not None:
             self.session.set_tracks_per_block(count)
 
+    def _handle_dj_persona_change(self, persona: str) -> None:
+        self.prefs.update(dj_persona=persona, immediate=True)
+        if self.session is not None:
+            self.session.set_dj_persona(persona)
+
+    def _handle_dj_speech_frequency_change(self, frequency: str) -> None:
+        self.prefs.update(dj_speech_frequency=frequency, immediate=True)
+        if self.session is not None:
+            self.session.set_dj_speech_frequency(frequency)
+
+    def _handle_get_memory_inspector(self, slot: Optional[str]) -> dict[str, Any]:
+        return {
+            "summary": self.memory.get_slot_summary(slot),
+            "cooldowns": self.memory.get_active_cooldowns(),
+        }
+
+    def _handle_unblock_track(self, track_id: str) -> int:
+        deleted = self.memory.unblock_track(track_id)
+        self.ui.set_stats(self.memory.get_stats())
+        return deleted
+
+    def _handle_unblock_artist(self, artist_name: str) -> int:
+        deleted = self.memory.unblock_artist(artist_name)
+        self.ui.set_stats(self.memory.get_stats())
+        return deleted
+
+    def _handle_export_memory_json(self, target_path: str) -> str:
+        return str(self.memory.export_json(target_path))
+
+    def _handle_import_memory_json(self, source_path: str) -> int:
+        dropped = self.memory.import_json(source_path)
+        self.ui.set_stats(self.memory.get_stats())
+        return dropped
+
     def _handle_voice_rate_change(self, rate: str) -> None:
         self.voice.set_rate(rate)
         self.prefs.update(voice_rate=rate, immediate=True)
@@ -764,6 +807,8 @@ class TidalFastQtApp:
             "language": getattr(self.prefs, "language", "es"),
             "close_to_tray": getattr(self.prefs, "close_to_tray", True),
             "sync_likes_to_tidal": bool(getattr(self.prefs, "sync_likes_to_tidal", False)),
+            "dj_persona": getattr(self.prefs, "dj_persona", "warm_fm"),
+            "dj_speech_frequency": getattr(self.prefs, "dj_speech_frequency", "per_block"),
         }
 
     def _handle_load_home(self) -> None:

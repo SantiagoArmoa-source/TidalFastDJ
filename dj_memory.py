@@ -1322,3 +1322,228 @@ class DJMemory:
                 "top_vibes": self.get_top_vibes(limit=5),
                 "time_slot": get_current_time_slot(),
             }
+
+    # ------------------------------------------------------------------
+    # Inspector de cooldowns y resumen por franja horaria (SQLite WAL)
+    # ------------------------------------------------------------------
+
+    def get_active_cooldowns(self, now_ts: Optional[float] = None) -> dict[str, list[dict[str, Any]]]:
+        """Devuelve pistas bloqueadas (21d played / 45d skipped) y artistas recientes (48h / 50 pistas)."""
+        now = time.time() if now_ts is None else float(now_ts)
+        played_cutoff = now - PLAYED_COOLDOWN_SECONDS
+        skipped_cutoff = now - SKIPPED_COOLDOWN_SECONDS
+        artist_cutoff = now - RECENT_ARTIST_HOURS * 3600
+
+        with self._io_lock:
+            if self._closed or self._conn is None:
+                return {"tracks": [], "artists": []}
+            track_rows = self._conn.execute(
+                """
+                SELECT kind, track_id, title, artist, MAX(ts) AS last_ts
+                FROM track_events
+                WHERE (kind = 'played' AND ts >= ?)
+                   OR (kind = 'skipped' AND ts >= ?)
+                GROUP BY kind, track_id
+                ORDER BY last_ts DESC
+                """,
+                (played_cutoff, skipped_cutoff),
+            ).fetchall()
+            recent_window_rows = self._conn.execute(
+                """
+                SELECT artist, ts
+                FROM track_events
+                WHERE kind = 'played'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (RECENT_ARTIST_TRACK_WINDOW,),
+            ).fetchall()
+            recent_hours_rows = self._conn.execute(
+                """
+                SELECT artist, MAX(ts) AS last_ts
+                FROM track_events
+                WHERE kind = 'played' AND ts >= ?
+                GROUP BY artist
+                ORDER BY last_ts DESC
+                """,
+                (artist_cutoff,),
+            ).fetchall()
+
+        tracks_by_id: dict[str, dict[str, Any]] = {}
+        for kind, tid, title, artist, last_ts in track_rows:
+            tid_str = str(tid or "").strip()
+            if not tid_str:
+                continue
+            ts_val = float(last_ts or 0.0)
+            window = SKIPPED_COOLDOWN_SECONDS if kind == "skipped" else PLAYED_COOLDOWN_SECONDS
+            rem = max(0, int(window - (now - ts_val)))
+            existing = tracks_by_id.get(tid_str)
+            if existing is None or rem > existing["remaining_seconds"]:
+                tracks_by_id[tid_str] = {
+                    "track_id": tid_str,
+                    "title": str(title or ""),
+                    "artist": str(artist or ""),
+                    "reason": str(kind),
+                    "remaining_seconds": rem,
+                    "ts": ts_val,
+                }
+        tracks_out = sorted(tracks_by_id.values(), key=lambda x: x["ts"], reverse=True)
+
+        artists_by_key: dict[str, dict[str, Any]] = {}
+        for raw_artist, last_ts in recent_hours_rows:
+            p_art = primary_artist_name(str(raw_artist or ""))
+            norm = normalize_key(p_art)
+            if not norm:
+                continue
+            ts_val = float(last_ts or 0.0)
+            rem = max(0, int(RECENT_ARTIST_HOURS * 3600 - (now - ts_val)))
+            prev = artists_by_key.get(norm)
+            if prev is None or ts_val > prev["ts"]:
+                artists_by_key[norm] = {
+                    "artist": p_art,
+                    "reason": "recent_48h",
+                    "remaining_seconds": rem,
+                    "ts": ts_val,
+                }
+        for raw_artist, ts_raw in recent_window_rows:
+            p_art = primary_artist_name(str(raw_artist or ""))
+            norm = normalize_key(p_art)
+            if not norm or norm in artists_by_key:
+                continue
+            artists_by_key[norm] = {
+                "artist": p_art,
+                "reason": "recent_50_window",
+                "remaining_seconds": 0,
+                "ts": float(ts_raw or 0.0),
+            }
+        artists_out = sorted(artists_by_key.values(), key=lambda x: x["ts"], reverse=True)
+        return {"tracks": tracks_out, "artists": artists_out}
+
+    def unblock_track(self, track_id: int | str) -> int:
+        """Elimina filas de cooldown (`played`, `skipped`) para `track_id` preservando `completed`."""
+        tid = str(track_id or "").strip()
+        if not tid:
+            return 0
+        with self._io_lock:
+            if self._closed or self._conn is None:
+                return 0
+            try:
+                self._conn.execute("BEGIN")
+                cur = self._conn.execute(
+                    "DELETE FROM track_events WHERE track_id = ? AND kind IN ('played', 'skipped')",
+                    (tid,),
+                )
+                deleted = int(cur.rowcount or 0)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                logger.warning("Error desbloqueando pista %s: %s", tid, exc)
+                return 0
+            with self._lock:
+                self._data["played"] = [x for x in self._data["played"] if str(x.get("id", "")) != tid]
+                self._data["skipped"] = [x for x in self._data["skipped"] if str(x.get("id", "")) != tid]
+        return deleted
+
+    def unblock_artist(self, artist_name: str) -> int:
+        """Elimina filas de cooldown (`played`, `skipped`) para `artist_name` preservando `completed`."""
+        norm_target = normalize_key(primary_artist_name(artist_name or ""))
+        if not norm_target:
+            return 0
+        with self._io_lock:
+            if self._closed or self._conn is None:
+                return 0
+            try:
+                rows = self._conn.execute(
+                    "SELECT id, artist FROM track_events WHERE kind IN ('played', 'skipped')"
+                ).fetchall()
+                row_ids = [
+                    int(rid)
+                    for rid, raw_art in rows
+                    if normalize_key(primary_artist_name(str(raw_art or ""))) == norm_target
+                ]
+                deleted = 0
+                if row_ids:
+                    self._conn.execute("BEGIN")
+                    for idx in range(0, len(row_ids), 500):
+                        chunk = row_ids[idx : idx + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        cur = self._conn.execute(
+                            f"DELETE FROM track_events WHERE id IN ({placeholders}) AND kind IN ('played', 'skipped')",
+                            chunk,
+                        )
+                        deleted += int(cur.rowcount or 0)
+                    self._conn.commit()
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                logger.warning("Error desbloqueando artista %s: %s", artist_name, exc)
+                return 0
+            with self._lock:
+                self._data["played"] = [
+                    x
+                    for x in self._data["played"]
+                    if normalize_key(primary_artist_name(str(x.get("artist", "")))) != norm_target
+                ]
+                self._data["skipped"] = [
+                    x
+                    for x in self._data["skipped"]
+                    if normalize_key(primary_artist_name(str(x.get("artist", "")))) != norm_target
+                ]
+        return deleted
+
+    def get_slot_summary(
+        self,
+        slot: Optional[str] = None,
+        *,
+        limit: int = 8,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Devuelve top artistas, vibras y pilares por franja horaria desde SQLite."""
+        req_slot = (slot or get_current_time_slot()).strip().lower()
+        eff_slot = req_slot if req_slot in TIME_SLOTS else get_current_time_slot()
+        now = time.time() if now_ts is None else float(now_ts)
+        lim = max(1, int(limit))
+
+        with self._io_lock:
+            if self._closed or self._conn is None:
+                return {"slot": eff_slot, "top_artists": [], "top_vibes": [], "top_pillars": []}
+            artist_rows = self._conn.execute("SELECT name, score, ts FROM artist_scores").fetchall()
+            slot_rows = self._conn.execute(
+                "SELECT kind, norm_key, score, ts FROM slot_scores WHERE slot = ?",
+                (eff_slot,),
+            ).fetchall()
+            vibe_rows = self._conn.execute("SELECT norm_key, label, score, ts FROM vibe_scores").fetchall()
+
+        top_artists: list[tuple[str, float]] = []
+        for name, score, ts in artist_rows:
+            val = _decay_value(float(score), float(ts), now)
+            if val > 0.25:
+                top_artists.append((str(name), round(val, 2)))
+        top_artists.sort(key=lambda kv: kv[1], reverse=True)
+
+        vibe_labels = {str(nk): str(lbl) for nk, lbl, _, _ in vibe_rows}
+        top_vibes: list[tuple[str, float]] = []
+        top_pillars: list[tuple[str, float]] = []
+        for kind, nk, score, ts in slot_rows:
+            val = _decay_value(float(score), float(ts), now)
+            if val <= 0.15:
+                continue
+            key_str = str(nk)
+            if kind == "vibe":
+                top_vibes.append((vibe_labels.get(key_str, key_str), round(val, 2)))
+            elif kind == "pillar":
+                top_pillars.append((key_str, round(val, 2)))
+        top_vibes.sort(key=lambda kv: kv[1], reverse=True)
+        top_pillars.sort(key=lambda kv: kv[1], reverse=True)
+
+        return {
+            "slot": eff_slot,
+            "top_artists": top_artists[:lim],
+            "top_vibes": top_vibes[:lim],
+            "top_pillars": top_pillars[:lim],
+        }

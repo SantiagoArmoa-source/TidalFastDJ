@@ -21,6 +21,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from config import BASE_DIR, atomic_write_text, settings
+from dj_brain import (
+    DEFAULT_DJ_PERSONA,
+    DEFAULT_DJ_SPEECH_FREQUENCY,
+    DJ_SPEECH_FREQUENCIES,
+    VALID_DJ_PERSONAS,
+)
 from i18n import DEFAULT_LANGUAGE, VALID_LANGUAGE_CODES
 from voice_engine import DUCK_VOLUME_MAX, DUCK_VOLUME_MIN, sanitize_custom_voices
 
@@ -58,6 +64,8 @@ PUBLIC_PREF_KEYS: frozenset[str] = frozenset(
         "close_to_tray",
         "gemini_auto_fallback",
         "sync_likes_to_tidal",
+        "dj_persona",
+        "dj_speech_frequency",
     }
 )
 
@@ -81,6 +89,20 @@ def _validate_language(raw: Any) -> Optional[str]:
         return None
     norm = raw.strip().lower()
     return norm if norm in VALID_LANGUAGE_CODES else None
+
+
+def _validate_dj_persona(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    return norm if norm in VALID_DJ_PERSONAS else None
+
+
+def _validate_dj_speech_frequency(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    return norm if norm in DJ_SPEECH_FREQUENCIES else None
 
 
 def _validate_voice_rate(raw: Any) -> Optional[str]:
@@ -132,6 +154,8 @@ class UserPreferences:
         self.close_to_tray: bool = True
         self.gemini_auto_fallback: bool = True
         self.sync_likes_to_tidal: bool = False
+        self.dj_persona: str = DEFAULT_DJ_PERSONA
+        self.dj_speech_frequency: str = DEFAULT_DJ_SPEECH_FREQUENCY
 
         self.load()
 
@@ -227,6 +251,16 @@ class UserPreferences:
                 self.gemini_auto_fallback = raw["gemini_auto_fallback"]
             if isinstance(raw.get("sync_likes_to_tidal"), bool):
                 self.sync_likes_to_tidal = raw["sync_likes_to_tidal"]
+            valid_persona = _validate_dj_persona(raw.get("dj_persona"))
+            if valid_persona is not None:
+                self.dj_persona = valid_persona
+            elif "dj_persona" in raw:
+                self.dj_persona = DEFAULT_DJ_PERSONA
+            valid_freq = _validate_dj_speech_frequency(raw.get("dj_speech_frequency"))
+            if valid_freq is not None:
+                self.dj_speech_frequency = valid_freq
+            elif "dj_speech_frequency" in raw:
+                self.dj_speech_frequency = DEFAULT_DJ_SPEECH_FREQUENCY
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
@@ -253,6 +287,8 @@ class UserPreferences:
             "close_to_tray": self.close_to_tray,
             "gemini_auto_fallback": self.gemini_auto_fallback,
             "sync_likes_to_tidal": self.sync_likes_to_tidal,
+            "dj_persona": self.dj_persona,
+            "dj_speech_frequency": self.dj_speech_frequency,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -334,6 +370,14 @@ class UserPreferences:
                     valid_l = _validate_language(val)
                     if valid_l is not None:
                         self.language = valid_l
+                elif key == "dj_persona":
+                    valid_p = _validate_dj_persona(val)
+                    if valid_p is not None:
+                        self.dj_persona = valid_p
+                elif key == "dj_speech_frequency":
+                    valid_f = _validate_dj_speech_frequency(val)
+                    if valid_f is not None:
+                        self.dj_speech_frequency = valid_f
                 elif key == "auto_dj":
                     if val is None or isinstance(val, bool):
                         self.auto_dj = val

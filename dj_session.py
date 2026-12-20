@@ -26,7 +26,13 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from audio_engine import AudioEngine
-from dj_brain import DJBrain
+from dj_brain import (
+    DEFAULT_DJ_PERSONA,
+    DEFAULT_DJ_SPEECH_FREQUENCY,
+    DJBrain,
+    normalize_dj_persona,
+    normalize_dj_speech_frequency,
+)
 from dj_memory import DJMemory, primary_artist_name
 from tidal_engine import PlaylistSummary, StreamInfo, TidalEngine, TidalEngineError, TrackMetadata
 from track_preloader import InMemoryStreamBridge, NextTrackPreloader
@@ -79,6 +85,8 @@ class DJSession:
         tracks_per_block: int = 5,
         auto_dj: bool = True,
         sync_likes_to_tidal: bool = False,
+        dj_persona: str = DEFAULT_DJ_PERSONA,
+        dj_speech_frequency: str = DEFAULT_DJ_SPEECH_FREQUENCY,
         on_state_change: Optional[Callable[[str, str], None]] = None,
         on_block_change: Optional[Callable[[CuratedBlock, int], None]] = None,
         on_track_change: Optional[Callable[[StreamInfo, int, int], None]] = None,
@@ -113,6 +121,9 @@ class DJSession:
         self._status_message: str = "Presiona START DJ o elige música en 🔍 EXP"
         self._tracks_per_block: int = max(3, min(8, int(tracks_per_block)))
         self._auto_dj: bool = bool(auto_dj and brain is not None)
+        self._dj_persona: str = normalize_dj_persona(dj_persona)
+        self._dj_speech_frequency: str = normalize_dj_speech_frequency(dj_speech_frequency)
+        self._tracks_since_speech: int = 0
         self._vibe_locked: bool = False
         self._active_prompt: str = ""
         self._manual_seed_context: str = ""
@@ -181,6 +192,27 @@ class DJSession:
         with self._lock:
             self._tracks_per_block = clamped
         return clamped
+
+    @property
+    def dj_persona(self) -> str:
+        with self._lock:
+            return self._dj_persona
+
+    def set_dj_persona(self, persona: str) -> str:
+        with self._lock:
+            self._dj_persona = normalize_dj_persona(persona)
+            return self._dj_persona
+
+    @property
+    def dj_speech_frequency(self) -> str:
+        with self._lock:
+            return self._dj_speech_frequency
+
+    def set_dj_speech_frequency(self, frequency: str) -> str:
+        with self._lock:
+            self._dj_speech_frequency = normalize_dj_speech_frequency(frequency)
+            self._tracks_since_speech = 0
+            return self._dj_speech_frequency
 
     @property
     def auto_dj(self) -> bool:
@@ -885,17 +917,26 @@ class DJSession:
             stream = self._current_stream
             block = self._current_block
             prompt = self._active_prompt or self._manual_seed_context
+            persona = self._dj_persona
+            next_meta = self._peek_next_track_unlocked()
         cur_label = (
             f"{stream.metadata.artist} - {stream.metadata.title}" if stream is not None else ""
         )
+        next_label = f"{next_meta.artist} - {next_meta.title}" if next_meta is not None else ""
+        album_name = str(getattr(stream.metadata, "album", "") or "") if stream is not None else ""
+        track_year = getattr(stream.metadata, "year", None) if stream is not None else None
         vibe_title = block.vibe_title if block is not None else "Sesión TidalFast"
         self._set_state("thinking", f"{self.voice.short_dj_name} preparando comentario...")
         try:
             script = self.brain.generate_live_intervention(
                 current_track=cur_label,
                 vibe_title=vibe_title,
+                next_track=next_label,
+                album=album_name,
+                year=track_year,
                 user_prompt=prompt,
                 voice_name=self.voice.voice_name,
+                persona=persona,
             )
             self._emit_script(script)
             mp3_path = self.voice.synthesize(script)
@@ -1110,6 +1151,8 @@ class DJSession:
             tracks_count = self._tracks_per_block
             effective_prompt = user_prompt or self._active_prompt
             manual_seed = "" if effective_prompt else self._manual_seed_context
+            persona = self._dj_persona
+            next_meta = self._peek_next_track_unlocked()
 
         block_artists = (
             [primary_artist_name(t.artist) for t in cur_block.tracks] if cur_block else []
@@ -1138,6 +1181,7 @@ class DJSession:
             if cur_stream is not None
             else ""
         )
+        next_label = f"{next_meta.artist} - {next_meta.title}" if next_meta is not None else ""
 
         plan, pillar = self.brain.generate_block(
             mode=mode,
@@ -1152,7 +1196,9 @@ class DJSession:
             blocked_artists=recent_artists_ordered,
             extra_played_labels=block_track_labels,
             current_track_label=cur_label,
+            next_track_label=next_label,
             voice_name=self.voice.voice_name,
+            persona=persona,
         )
 
         candidate_pairs = [(c.artist, c.title) for c in plan.tracks]
@@ -1282,6 +1328,8 @@ class DJSession:
             self._prefetch_retry_after = 0.0
             self._auto_advance_triggered_gen = -1
             self._sets_since_profile_refresh += 1
+            self._tracks_since_speech = 0
+            freq = self._dj_speech_frequency
 
         self.memory.record_set_started(
             vibe_title=block.vibe_title,
@@ -1294,7 +1342,8 @@ class DJSession:
         self._emit_block_and_track(block, stream_info, start_idx)
         self._schedule_next_track_preload()
 
-        if block.voice_path is not None and not self.voice.muted:
+        should_speak_intro = freq != "intro_only" or block.mode == "inicio"
+        if should_speak_intro and block.voice_path is not None and not self.voice.muted:
             threading.Thread(
                 target=self._speak_block_intro,
                 args=(block.voice_path, block.vibe_tag, gen, seq),
@@ -1324,6 +1373,63 @@ class DJSession:
         except Exception as exc:
             logger.warning("Error reproduciendo voz de intro: %s", exc)
             self._set_state("error", f"Error voz: {exc}")
+            return
+        with self._lock:
+            still_current = (
+                self._block_generation == expected_gen
+                and self._play_request_seq == expected_seq
+            )
+        if not self._stop_event.is_set() and still_current and self.audio.is_playing:
+            self._set_state("playing", f"Sonando · {vibe_tag}")
+
+    def _speak_track_transition(
+        self,
+        *,
+        current_track: str,
+        vibe_title: str,
+        vibe_tag: str,
+        next_track: str,
+        album: str,
+        year: Optional[int | str],
+        user_prompt: str,
+        persona: str,
+        expected_gen: int,
+        expected_seq: int,
+    ) -> None:
+        if self._stop_event.wait(0.45):
+            return
+        with self._lock:
+            if self._block_generation != expected_gen or self._play_request_seq != expected_seq:
+                return
+        if self.voice.muted or self.brain is None:
+            return
+        try:
+            script = self.brain.generate_live_intervention(
+                current_track=current_track,
+                vibe_title=vibe_title,
+                next_track=next_track,
+                album=album,
+                year=year,
+                user_prompt=user_prompt,
+                voice_name=self.voice.voice_name,
+                persona=persona,
+            )
+            with self._lock:
+                if self._stop_event.is_set() or self._block_generation != expected_gen or self._play_request_seq != expected_seq:
+                    return
+            if self.voice.muted:
+                return
+            self._emit_script(script)
+            mp3_path = self.voice.synthesize(script)
+            with self._lock:
+                if self._stop_event.is_set() or self._block_generation != expected_gen or self._play_request_seq != expected_seq:
+                    return
+            if self.voice.muted:
+                return
+            self._set_state("speaking", f"{self.voice.short_dj_name} al aire · {vibe_tag}")
+            self.voice.speak_file(mp3_path)
+        except Exception as exc:
+            logger.warning("Error en intervención periódica del DJ: %s", exc)
             return
         with self._lock:
             still_current = (
@@ -1375,11 +1481,49 @@ class DJSession:
                 self._current_index = cur_idx
                 self._current_stream = stream_info
                 self._track_completed_credited = False
+                self._tracks_since_speech += 1
+                speech_freq = self._dj_speech_frequency
+                speech_interval = 2 if speech_freq == "every_2_tracks" else (3 if speech_freq == "every_3_tracks" else 0)
+                should_speak_transition = (
+                    speech_interval > 0
+                    and self._tracks_since_speech >= speech_interval
+                    and self.brain is not None
+                    and not self.voice.muted
+                )
+                if should_speak_transition:
+                    self._tracks_since_speech = 0
+                    persona = self._dj_persona
+                    next_meta = self._peek_next_track_unlocked()
+                    prompt = self._active_prompt or self._manual_seed_context
+                else:
+                    persona = DEFAULT_DJ_PERSONA
+                    next_meta = None
+                    prompt = ""
 
             self.memory.record_track_played(track.track_id, track.title, track.artist)
             self._emit_block_and_track(block, stream_info, cur_idx)
             self._set_state("playing", f"Sonando · {block.vibe_tag}")
             self._schedule_next_track_preload()
+            if should_speak_transition:
+                cur_label = f"{track.artist} - {track.title}"
+                next_label = f"{next_meta.artist} - {next_meta.title}" if next_meta is not None else ""
+                threading.Thread(
+                    target=self._speak_track_transition,
+                    kwargs={
+                        "current_track": cur_label,
+                        "vibe_title": block.vibe_title,
+                        "vibe_tag": block.vibe_tag,
+                        "next_track": next_label,
+                        "album": str(getattr(track, "album", "") or ""),
+                        "year": getattr(track, "year", None),
+                        "user_prompt": prompt,
+                        "persona": persona,
+                        "expected_gen": expected_gen,
+                        "expected_seq": req_seq,
+                    },
+                    name="TidalFast-TrackTransitionVoice",
+                    daemon=True,
+                ).start()
             return
 
         with self._lock:

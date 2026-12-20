@@ -216,7 +216,7 @@ class QtUIV2Tests(unittest.TestCase):
             self._app.processEvents()
             self.assertEqual(win._active_nav, "settings")
             self.assertEqual(win.stack.currentWidget(), win.settings_view)
-            self.assertEqual(len(win.settings_view.section_buttons), 5)
+            self.assertEqual(len(win.settings_view.section_buttons), len(SETTINGS_SECTIONS))
 
             for sid, _lbl in SETTINGS_SECTIONS:
                 win.settings_view.select_section(sid, refresh=(sid != "cache"))
@@ -1504,6 +1504,87 @@ class QtUIV2Tests(unittest.TestCase):
             self.assertEqual(dc.btn_save_playlist.text(), i18n.tr("dj.btn_save_playlist"))
             self.assertEqual(sv.chk_sync_likes_tidal.text(), i18n.tr("settings.sync_likes_tidal"))
         finally:
+            win.close()
+
+
+    def test_phase1b_voices_persona_and_memory_tab_ui(self) -> None:
+        from ui_qt.main_window import TidalFastQtWindow
+
+        fired: list[object] = []
+        cooldowns_state = {
+            "tracks": [
+                {
+                    "track_id": "99",
+                    "title": "Voyager",
+                    "artist": "Daft Punk",
+                    "reason": "played",
+                    "remaining_seconds": 7200,
+                    "ts": 1000.0,
+                }
+            ],
+            "artists": [
+                {
+                    "artist": "Justice",
+                    "reason": "recent_48h",
+                    "remaining_seconds": 3600,
+                    "ts": 1000.0,
+                }
+            ],
+        }
+
+        cb = _make_noop_callbacks()
+        cb.on_dj_persona_change = lambda p: fired.append(("persona", p))
+        cb.on_dj_speech_frequency_change = lambda f: fired.append(("freq", f))
+        cb.on_get_memory_inspector = lambda slot: {
+            "summary": {
+                "slot": slot or "noche",
+                "top_artists": [("Daft Punk", 4.5)],
+                "top_vibes": [("NIGHT DRIVE", 3.2)],
+                "top_pillars": [("sesion_inmersiva", 2.1)],
+            },
+            "cooldowns": cooldowns_state,
+        }
+
+        def _unblock_track(tid: str) -> int:
+            fired.append(("unblock_track", tid))
+            cooldowns_state["tracks"] = [t for t in cooldowns_state["tracks"] if t["track_id"] != tid]
+            return 1
+
+        cb.on_unblock_track = _unblock_track
+        cb.on_get_settings_snapshot = lambda: {
+            "dj_persona": "energetic",
+            "dj_speech_frequency": "every_3_tracks",
+        }
+
+        win = TidalFastQtWindow(skin_manager=SkinManager(), callbacks=cb, enable_tray=False)
+        try:
+            win.show()
+            sv = win.settings_view
+            sv.refresh_from_snapshot()
+            self.assertEqual(sv.cmb_dj_persona.currentData(), "energetic")
+            self.assertEqual(sv.cmb_dj_speech_freq.currentData(), "every_3_tracks")
+            self.assertEqual(fired, [])
+
+            idx_nerd = sv.cmb_dj_persona.findData("music_nerd")
+            sv.cmb_dj_persona.setCurrentIndex(idx_nerd)
+            self.assertIn(("persona", "music_nerd"), fired)
+
+            sv.select_section("memory")
+            self.assertEqual(sv.lst_mem_cooldowns.count(), 2)
+            sv.lst_mem_cooldowns.setCurrentRow(0)
+            sv.btn_mem_unblock.click()
+            self.assertIn(("unblock_track", "99"), fired)
+            self.assertEqual(sv.lst_mem_cooldowns.count(), 1)
+
+            win.set_language("en", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.btn_mem_unblock.text(), i18n.tr("settings.memory_unblock"))
+            self.assertEqual(sv.section_buttons["memory"].text(), i18n.tr("settings.tab_memory"))
+            win.set_language("es", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.section_buttons["memory"].text(), i18n.tr("settings.tab_memory"))
+        finally:
+            i18n.set_language("es")
             win.close()
 
 

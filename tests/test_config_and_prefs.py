@@ -218,6 +218,30 @@ class ConfigAndPrefsTests(unittest.TestCase):
             finally:
                 reloaded.close()
 
+    def test_user_prefs_persona_and_speech_frequency_validation_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "prefs.json"
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertEqual(prefs.dj_persona, "warm_fm")
+                self.assertEqual(prefs.dj_speech_frequency, "per_block")
+                prefs.update(immediate=True, dj_persona="invalid_persona", dj_speech_frequency="never_ever")
+                self.assertEqual(prefs.dj_persona, "warm_fm")
+                self.assertEqual(prefs.dj_speech_frequency, "per_block")
+
+                prefs.update(immediate=True, dj_persona="music_nerd", dj_speech_frequency="every_2_tracks")
+                self.assertEqual(prefs.dj_persona, "music_nerd")
+                self.assertEqual(prefs.dj_speech_frequency, "every_2_tracks")
+            finally:
+                prefs.close()
+
+            reloaded = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertEqual(reloaded.dj_persona, "music_nerd")
+                self.assertEqual(reloaded.dj_speech_frequency, "every_2_tracks")
+            finally:
+                reloaded.close()
+
 
 if __name__ == "__main__":
     unittest.main()
