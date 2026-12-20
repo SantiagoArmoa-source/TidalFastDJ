@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Dependencias de Python (requirements.txt / pyproject.toml en la raíz)
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  # Dependencias de Rust (tidalfast_dsp/Cargo.toml y Cargo.lock)
+  - package-ecosystem: "cargo"
+    directory: "/tidalfast_dsp"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
