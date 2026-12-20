@@ -18,9 +18,10 @@ from skin_manager import Skin
 from ui.callbacks import EQ_BAND_LABELS, EQ_PRESETS, _format_mmss
 
 try:
-    from PySide6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
+    from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram
     from PySide6.QtOpenGLWidgets import QOpenGLWidget
 except ImportError:  # pragma: no cover - optional OpenGL module fallback
+    QOpenGLBuffer = None  # type: ignore[assignment,misc]
     QOpenGLShader = None  # type: ignore[assignment,misc]
     QOpenGLShaderProgram = None  # type: ignore[assignment,misc]
     QOpenGLWidget = None  # type: ignore[assignment,misc]
@@ -109,7 +110,7 @@ void main() {
 
 def _is_gl_platform_supported() -> bool:
     """Returns False in headless/offscreen Qt modes where OpenGL surfaces must be skipped."""
-    if QOpenGLWidget is None or QOpenGLShader is None or QOpenGLShaderProgram is None:
+    if QOpenGLWidget is None or QOpenGLShader is None or QOpenGLShaderProgram is None or QOpenGLBuffer is None:
         return False
     app = QApplication.instance()
     if app is None:
@@ -135,7 +136,11 @@ if QOpenGLWidget is not None:
             super().__init__(parent)
             self._on_gl_failed = on_gl_failed
             self._program: Optional[QOpenGLShaderProgram] = None
+            self._vbo: Optional[QOpenGLBuffer] = None
+            self._attr_pos: int = -1
+            self._u_state_loc: int = -1
             self._failed = False
+            self._ctx_connected = False
             self._levels: list[float] = [0.0] * 14
             self._peaks: list[float] = [0.0] * 14
             self._dj_state: str = "idle"
@@ -177,20 +182,29 @@ if QOpenGLWidget is not None:
                 return
             self._failed = True
             logger.warning("OpenGL spectrum shader unavailable; falling back to QPainter: %s", reason)
-            self._on_gl_failed()
+            # Defer teardown until Qt finishes the active initializeGL/resizeGL/paintGL callback;
+            # reparenting or calling doneCurrent() synchronously mid-paint crashes Qt C++.
+            QTimer.singleShot(0, self._on_gl_failed)
 
         def cleanup_gl(self) -> None:
             prog = self._program
+            vbo = self._vbo
             self._program = None
-            if prog is None:
+            self._vbo = None
+            self._attr_pos = -1
+            self._u_state_loc = -1
+            if prog is None and vbo is None:
                 return
             try:
                 ctx = self.context()
                 if ctx is not None and ctx.isValid():
                     self.makeCurrent()
                     try:
-                        prog.release()
-                        prog.removeAllShaders()
+                        if vbo is not None and vbo.isCreated():
+                            vbo.destroy()
+                        if prog is not None:
+                            prog.release()
+                            prog.removeAllShaders()
                     finally:
                         self.doneCurrent()
             except Exception as exc:
@@ -202,6 +216,9 @@ if QOpenGLWidget is not None:
                 if ctx is None or not ctx.isValid():
                     self._fail("invalid QOpenGLContext")
                     return
+                if not self._ctx_connected:
+                    self._ctx_connected = True
+                    ctx.aboutToBeDestroyed.connect(self.cleanup_gl)
                 prog = QOpenGLShaderProgram(self)
                 if not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _GL_VERTEX_SRC):
                     self._fail(prog.log() or "vertex shader compile error")
@@ -212,13 +229,45 @@ if QOpenGLWidget is not None:
                 if not prog.link():
                     self._fail(prog.log() or "shader link error")
                     return
+                attr_pos = prog.attributeLocation("a_pos")
+                if attr_pos < 0:
+                    self._fail("missing a_pos attribute location")
+                    return
+                import array as _array
+
+                quad = _array.array("f", [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0])
+                quad_bytes = quad.tobytes()
+                vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+                if not vbo.create() or not vbo.bind():
+                    self._fail("failed to create vertex buffer")
+                    return
+                try:
+                    vbo.allocate(quad_bytes, len(quad_bytes))
+                finally:
+                    vbo.release()
                 self._program = prog
+                self._vbo = vbo
+                self._attr_pos = attr_pos
+                self._u_state_loc = prog.uniformLocation("u_state")
+            except Exception as exc:
+                self._fail(str(exc))
+
+        def resizeGL(self, w: int, h: int) -> None:
+            if self._failed:
+                return
+            try:
+                ctx = self.context()
+                if ctx is None or not ctx.isValid():
+                    return
+                dpr = float(self.devicePixelRatioF() or 1.0)
+                ctx.functions().glViewport(0, 0, max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
             except Exception as exc:
                 self._fail(str(exc))
 
         def paintGL(self) -> None:
             prog = self._program
-            if self._failed or prog is None:
+            vbo = self._vbo
+            if self._failed or prog is None or vbo is None or self._attr_pos < 0:
                 return
             try:
                 ctx = self.context()
@@ -226,29 +275,33 @@ if QOpenGLWidget is not None:
                     self._fail("lost QOpenGLContext")
                     return
                 funcs = ctx.functions()
+                dpr = float(self.devicePixelRatioF() or 1.0)
+                funcs.glViewport(0, 0, max(1, int(round(self.width() * dpr))), max(1, int(round(self.height() * dpr))))
                 funcs.glClearColor(self._c_bg[0], self._c_bg[1], self._c_bg[2], 1.0)
                 funcs.glClear(0x00004000)  # GL_COLOR_BUFFER_BIT
                 if not prog.bind():
                     return
                 try:
-                    prog.setUniformValueArray("u_levels", self._levels)
-                    prog.setUniformValueArray("u_peaks", self._peaks)
+                    prog.setUniformValueArray("u_levels", self._levels, 14, 1)
+                    prog.setUniformValueArray("u_peaks", self._peaks, 14, 1)
                     prog.setUniformValue("u_bg", *self._c_bg)
                     prog.setUniformValue("u_low", *self._c_low)
                     prog.setUniformValue("u_mid", *self._c_mid)
                     prog.setUniformValue("u_high", *self._c_high)
                     prog.setUniformValue("u_peak", *self._c_peak)
                     prog.setUniformValue("u_accent", *self._c_accent)
-                    state_id = 1 if self._dj_state == "speaking" else (2 if self._dj_state == "thinking" else 0)
-                    prog.setUniformValue("u_state", state_id)
-                    loc = prog.attributeLocation("a_pos")
-                    if loc >= 0:
-                        import array as _array
-                        quad = _array.array("f", [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0])
-                        prog.enableAttributeArray(loc)
-                        prog.setAttributeArray(loc, quad.tobytes(), 2, 0)
+                    if self._u_state_loc >= 0:
+                        state_id = 1 if self._dj_state == "speaking" else (2 if self._dj_state == "thinking" else 0)
+                        prog.setUniformValue1i(self._u_state_loc, state_id)
+                    if not vbo.bind():
+                        return
+                    try:
+                        prog.enableAttributeArray(self._attr_pos)
+                        prog.setAttributeBuffer(self._attr_pos, 0x1406, 0, 2, 0)  # GL_FLOAT
                         funcs.glDrawArrays(0x0005, 0, 4)  # GL_TRIANGLE_STRIP
-                        prog.disableAttributeArray(loc)
+                        prog.disableAttributeArray(self._attr_pos)
+                    finally:
+                        vbo.release()
                 finally:
                     prog.release()
             except Exception as exc:
@@ -443,7 +496,10 @@ class StageVisualizerWidget(_SkinnedWidget):
             if self._gl_canvas is not None:
                 self._destroy_gl_canvas()
             return
-        if self._gl_canvas is None and _SpectrumGlCanvas is not None:
+        is_shown = self._window_visible and self.isVisible()
+        if self._gl_canvas is None:
+            if not is_shown or _SpectrumGlCanvas is None:
+                return
             try:
                 canvas = _SpectrumGlCanvas(self, on_gl_failed=self._on_gl_canvas_failed)
                 canvas.set_palette_colors(
@@ -463,8 +519,9 @@ class StageVisualizerWidget(_SkinnedWidget):
         if self._gl_canvas is not None:
             x0, y0, sw, sh = self._spectrum_rect()
             self._gl_canvas.setGeometry(x0, y0, sw, sh)  # type: ignore[attr-defined]
-            self._gl_canvas.setVisible(self._window_visible and self.isVisible())  # type: ignore[attr-defined]
-            self._gl_canvas.update_spectrum(self._levels, self._peaks, self._dj_state)  # type: ignore[attr-defined]
+            self._gl_canvas.setVisible(is_shown)  # type: ignore[attr-defined]
+            if is_shown:
+                self._gl_canvas.update_spectrum(self._levels, self._peaks, self._dj_state)  # type: ignore[attr-defined]
 
     def live_fft_enabled(self) -> bool:
         return self._live_fft_enabled
