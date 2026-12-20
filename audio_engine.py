@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 from config import BASE_DIR, BUNDLE_DIR, LIBS_DIR
+from i18n import tr
 
 logger = logging.getLogger(__name__)
 
@@ -325,7 +326,7 @@ class AudioEngine:
     def list_audio_devices(self) -> list[tuple[str, str]]:
         """Lista los dispositivos de salida WASAPI disponibles `(device_id, descripcion)`."""
         self._ensure_open()
-        out: list[tuple[str, str]] = [("auto", "Automático (Sistema · WASAPI)")]
+        out: list[tuple[str, str]] = [("auto", tr("bar.wasapi_auto"))]
         try:
             raw = self.music_player.audio_device_list or []
         except Exception:
@@ -353,7 +354,7 @@ class AudioEngine:
         for dev_id, desc in self.list_audio_devices():
             if dev_id == target:
                 return desc
-        return "Automático (Sistema · WASAPI)"
+        return tr("bar.wasapi_auto")
 
     def set_audio_device(self, device_id: str) -> str:
         """Cambia en caliente la salida de audio de música y voz (fallback seguro a `auto`)."""

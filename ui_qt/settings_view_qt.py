@@ -98,6 +98,38 @@ SETTINGS_SECTIONS: tuple[tuple[str, str], ...] = (
 _BUILTIN_VOICE_IDS: frozenset[str] = frozenset(vid.lower() for vid, _, _ in AVAILABLE_VOICES)
 
 
+def _escape_qt_mnemonic(text: str) -> str:
+    """Escapa '&' literal como '&&' para que Qt no lo consuma como atajo mnemónico."""
+    return text.replace("&", "&&")
+
+
+def _settings_group_bindings(view: "SettingsViewWidget") -> tuple[tuple[QGroupBox, str], ...]:
+    return (
+        (view.gb_tidal, "settings.tidal_group"),
+        (view.gb_creds, "settings.creds_group"),
+        (view.gb_rpg, "settings.rpg_group"),
+        (view.gb_out, "settings.audio_out_group"),
+        (view.gb_dj, "settings.dj_mix_group"),
+        (view.gb_eq, "settings.eq_group"),
+        (view.gb_language, "settings.language_group"),
+        (view.gb_window_behavior, "settings.window_behavior_group"),
+        (view.gb_visualizer, "settings.visualizer_group"),
+        (view.gb_skins, "settings.skins_group"),
+        (view.gb_bg, "settings.bg_group"),
+        (view.gb_cache, "settings.cache_group"),
+        (view.gb_voices_active, "settings.voices_active_group"),
+        (view.gb_voices_persona, "settings.voices_persona_group"),
+        (view.gb_voices_manual, "settings.voices_manual_group"),
+        (view.gb_voices_cat, "settings.voices_catalog_group"),
+        (view.gb_mem_summary, "settings.memory_summary_group"),
+        (view.gb_mem_cooldowns, "settings.memory_cooldowns_group"),
+        (view.gb_mem_io, "settings.memory_io_group"),
+        (view.gb_int_discord, "settings.int_discord_group"),
+        (view.gb_int_lb, "settings.int_lb_group"),
+        (view.gb_int_lfm, "settings.int_lfm_group"),
+    )
+
+
 class SettingsViewWidget(QWidget):
     """Vista integrada de Configuración dentro del `QStackedWidget` principal."""
 
@@ -152,7 +184,7 @@ class SettingsViewWidget(QWidget):
         self.section_buttons: dict[str, QPushButton] = {}
         for sid, label_key in SETTINGS_SECTIONS:
             btn = make_button(
-                tr(label_key),
+                _escape_qt_mnemonic(tr(label_key)),
                 obj_name="SettingsTabButton",
                 slot=lambda _=False, s=sid: self.select_section(s),
             )
@@ -173,6 +205,8 @@ class SettingsViewWidget(QWidget):
         self._build_memory_section()
         self._build_integrations_section()
 
+        for gb, key in _settings_group_bindings(self):
+            gb.setTitle(_escape_qt_mnemonic(tr(key)))
         self.select_section("account", refresh=False)
 
     def _submit_bg(self, fn: Callable[[], None]) -> None:
@@ -224,37 +258,22 @@ class SettingsViewWidget(QWidget):
     # Internacionalización en vivo (`retranslate_ui`)
     # ------------------------------------------------------------------
 
+    def _retranslate_device_items(self) -> None:
+        auto_label = tr("bar.wasapi_auto")
+        with _blocked_signals(self.cmb_device):
+            for idx in range(self.cmb_device.count()):
+                if self.cmb_device.itemData(idx) == "auto":
+                    self.cmb_device.setItemText(idx, auto_label)
+
     def retranslate_ui(self) -> None:
         """Actualiza en vivo todos los textos de las 5 sub-secciones de Configuración."""
         for sid, label_key in SETTINGS_SECTIONS:
             if sid in self.section_buttons:
-                self.section_buttons[sid].setText(tr(label_key))
+                self.section_buttons[sid].setText(_escape_qt_mnemonic(tr(label_key)))
 
-        for gb, key in (
-            (self.gb_tidal, "settings.tidal_group"),
-            (self.gb_creds, "settings.creds_group"),
-            (self.gb_rpg, "settings.rpg_group"),
-            (self.gb_out, "settings.audio_out_group"),
-            (self.gb_dj, "settings.dj_mix_group"),
-            (self.gb_eq, "settings.eq_group"),
-            (self.gb_language, "settings.language_group"),
-            (self.gb_window_behavior, "settings.window_behavior_group"),
-            (self.gb_visualizer, "settings.visualizer_group"),
-            (self.gb_skins, "settings.skins_group"),
-            (self.gb_bg, "settings.bg_group"),
-            (self.gb_cache, "settings.cache_group"),
-            (self.gb_voices_active, "settings.voices_active_group"),
-            (self.gb_voices_persona, "settings.voices_persona_group"),
-            (self.gb_voices_manual, "settings.voices_manual_group"),
-            (self.gb_voices_cat, "settings.voices_catalog_group"),
-            (self.gb_mem_summary, "settings.memory_summary_group"),
-            (self.gb_mem_cooldowns, "settings.memory_cooldowns_group"),
-            (self.gb_mem_io, "settings.memory_io_group"),
-            (self.gb_int_discord, "settings.int_discord_group"),
-            (self.gb_int_lb, "settings.int_lb_group"),
-            (self.gb_int_lfm, "settings.int_lfm_group"),
-        ):
-            gb.setTitle(tr(key))
+        for gb, key in _settings_group_bindings(self):
+            gb.setTitle(_escape_qt_mnemonic(tr(key)))
+        self._retranslate_device_items()
 
         for w, key in (
             (self.lbl_page_title, "settings.title"),
@@ -825,7 +844,8 @@ class SettingsViewWidget(QWidget):
         with _blocked_signals(self.cmb_device):
             self.cmb_device.clear()
             for did, desc in devices:
-                self.cmb_device.addItem(desc, did)
+                label = tr("bar.wasapi_auto") if did == "auto" else desc
+                self.cmb_device.addItem(label, did)
         _select_combo(self.cmb_device, active_id, fallback_index=0)
 
     def _refresh_devices(self) -> None:

@@ -1811,7 +1811,10 @@ class TidalFastQtWindow(QMainWindow):
             try:
                 devs = self.cb.on_list_audio_devices()
                 if devs:
-                    return devs
+                    return [
+                        (did, tr("bar.wasapi_auto") if did == "auto" else desc)
+                        for did, desc in devs
+                    ]
             except Exception:
                 pass
         return [("auto", tr("bar.wasapi_auto"))]

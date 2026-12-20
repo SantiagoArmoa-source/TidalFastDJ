@@ -790,7 +790,7 @@ class QtUIV2Tests(unittest.TestCase):
             self.assertEqual(win.sb_model.index(0, 0).data(win.col_cards_model.roleNames() and 258), "12 tracks")
             self.assertEqual(win.bb_btn_vibe.text(), "★ START DJ")
             self.assertEqual(win.dj_console.btn_nope.text(), "✖ NOPE")
-            self.assertEqual(win.settings_view.section_buttons["account"].text(), "Account & Credentials")
+            self.assertEqual(win.settings_view.section_buttons["account"].text(), "Account && Credentials")
             self.assertEqual(win.settings_view.section_buttons["appearance"].text(), "Appearance")
             self.assertEqual(win.det_tracks_model.headerData(1, i18n_qt_horiz()), "Title")
             self.assertEqual(win.det_tracks_model.headerData(2, i18n_qt_horiz()), "Artist")
@@ -2041,6 +2041,65 @@ class QtUIV2Tests(unittest.TestCase):
             win.set_language("es", notify=False)
             self._app.processEvents()
             self.assertEqual(sv.gb_visualizer.title(), i18n.tr("settings.visualizer_group"))
+        finally:
+            i18n.set_language("es")
+            win.close()
+
+    def test_settings_retranslate_device_label_and_mnemonic_escaping(self) -> None:
+        import i18n
+        from skin_manager import SkinManager
+        from ui_qt.main_window import TidalFastQtWindow
+
+        device_calls: list[str] = []
+        cb = _make_noop_callbacks()
+        # Simulate a hardcoded Spanish label coming back from an audio device callback.
+        cb.on_list_audio_devices = lambda: [
+            ("auto", "Automático (Sistema · WASAPI)"),
+            ("wasapi/dac", "USB DAC"),
+        ]
+        cb.on_audio_device_change = lambda dev_id: device_calls.append(dev_id)
+
+        win = TidalFastQtWindow(
+            SkinManager(),
+            cb,
+            initial_language="en",
+            initial_audio_device="auto",
+            enable_tray=False,
+        )
+        try:
+            sv = win.settings_view
+            sv._populate_devices("auto")
+            self._app.processEvents()
+
+            # Initial English state: localized default device text & escaped '&&' mnemonics.
+            self.assertEqual(sv.cmb_device.itemData(0), "auto")
+            self.assertEqual(sv.cmb_device.itemText(0), "Automatic (System · WASAPI)")
+            self.assertEqual(sv.cmb_device.currentIndex(), 0)
+            self.assertEqual(sv.section_buttons["account"].text(), "Account && Credentials")
+            self.assertEqual(sv.section_buttons["audio"].text(), "Sound && EQ")
+            self.assertEqual(sv.gb_out.title(), "Streaming Quality && WASAPI Output")
+            self.assertEqual(sv.gb_dj.title(), "AI DJ Mix && Voice")
+            self.assertEqual(sv.gb_rpg.title(), "RPG Stats && Long-Term Memory")
+            self.assertEqual(sv.gb_bg.title(), "Background Image && Live Opacity")
+            self.assertEqual(sv.gb_voices_persona.title(), "DJ Persona && Speech Frequency")
+            self.assertEqual(sv.gb_mem_summary.title(), "Affinities && Time-Slot Summary")
+            self.assertEqual(sv.gb_mem_io.title(), "JSON Backup && Import")
+
+            # Switching to ES and back to EN updates default device text without losing data or firing callbacks.
+            win.set_language("es", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.cmb_device.itemData(0), "auto")
+            self.assertEqual(sv.cmb_device.itemText(0), "Automático (Sistema · WASAPI)")
+            self.assertEqual(sv.cmb_device.currentIndex(), 0)
+            self.assertEqual(sv.cmb_device.itemText(1), "USB DAC")
+            self.assertEqual(sv.cmb_device.itemData(1), "wasapi/dac")
+
+            win.set_language("en", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.cmb_device.itemData(0), "auto")
+            self.assertEqual(sv.cmb_device.itemText(0), "Automatic (System · WASAPI)")
+            self.assertEqual(sv.cmb_device.currentIndex(), 0)
+            self.assertEqual(device_calls, [])
         finally:
             i18n.set_language("es")
             win.close()
