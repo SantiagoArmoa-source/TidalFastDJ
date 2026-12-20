@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 tidalfast_dsp_core = { path = "../tidalfast_dsp_core" }
-pyo3 = { version = "0.25", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
