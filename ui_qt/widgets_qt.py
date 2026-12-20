@@ -50,60 +50,214 @@ uniform vec3 u_high;
 uniform vec3 u_peak;
 uniform vec3 u_accent;
 uniform int u_state;
+uniform float u_time;
+uniform vec2 u_resolution;
+
+float get_level(int idx) {
+    float v = 0.0;
+    for (int i = 0; i < 14; ++i) {
+        if (i == idx) {
+            v = u_levels[i];
+        }
+    }
+    return clamp(v, 0.0, 1.0);
+}
+
+float get_peak(int idx) {
+    float v = 0.0;
+    for (int i = 0; i < 14; ++i) {
+        if (i == idx) {
+            v = u_peaks[i];
+        }
+    }
+    return clamp(v, 0.0, 1.0);
+}
+
+float sd_round_box(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+vec3 bar_palette(float h, float fidx) {
+    float t = clamp(h, 0.0, 1.0);
+    vec3 grad = (t < 0.52)
+        ? mix(u_low, u_mid, t / 0.52)
+        : mix(u_mid, u_high, (t - 0.52) / 0.48);
+
+    if (u_state == 1) {
+        // Speaking: warm amber/crimson shift on upper energy while honoring active skin.
+        vec3 amber = mix(u_mid, vec3(1.0, 0.52, 0.14), 0.58);
+        vec3 crimson = mix(u_high, vec3(1.0, 0.14, 0.24), 0.62);
+        vec3 speak_grad = (t < 0.48)
+            ? mix(amber, u_mid, 0.35 * (1.0 - t / 0.48))
+            : mix(amber, crimson, (t - 0.48) / 0.52);
+        grad = mix(grad, speak_grad, 0.75);
+    } else if (u_state == 2) {
+        // Thinking: luminous accent sweep across bars.
+        float wave = 0.5 + 0.5 * sin(u_time * 3.2 - fidx * 0.52);
+        grad = mix(u_accent, mix(u_mid, u_accent, 0.55), wave * 0.65);
+        grad = mix(grad, u_peak, 0.18 * pow(max(t, 0.0), 1.6));
+    }
+    return grad;
+}
 
 void main() {
     float bars = 14.0;
+    float segs = 10.0;
+    float baseline = 0.19;
+    float top_y = 0.96;
+    float bar_span = top_y - baseline;
+
     float bar_pos = v_uv.x * bars;
     int idx = int(clamp(floor(bar_pos), 0.0, 13.0));
     float fx = fract(bar_pos);
-    float segs = 8.0;
-    float fy = fract(v_uv.y * segs);
-    float seg_idx = floor(v_uv.y * segs);
+    float fidx = float(idx);
 
-    float lvl = 0.0;
-    float pk = 0.0;
-    for (int i = 0; i < 14; ++i) {
-        if (i == idx) {
-            lvl = u_levels[i];
-            pk = u_peaks[i];
-        }
-    }
+    float lvl = get_level(idx);
+    float pk = get_peak(idx);
 
+    float bass = (get_level(0) + get_level(1) + get_level(2)) * 0.3333;
+    float total_energy = clamp(bass + (get_level(5) + get_level(6)) * 0.25, 0.0, 1.0);
+    float breath = 0.5 + 0.5 * sin(u_time * 1.45);
+    float aa_px = 1.0 / max(min(u_resolution.x, u_resolution.y), 32.0);
+    float aa_cell = clamp(aa_px * 2.2, 0.015, 0.065);
+
+    // 1. Subtle bass-reactive ambient backdrop + horizon glow + vignette.
     vec3 col = u_bg;
-    float in_bar = step(0.10, fx) * step(fx, 0.90);
-    float in_seg = step(0.12, fy) * step(fy, 0.94);
+    float vig_d = length((v_uv - vec2(0.5, 0.44)) * vec2(1.08, 1.18));
+    float vig = 1.0 - smoothstep(0.35, 1.08, vig_d) * 0.28;
+    col *= vig;
 
-    if (in_bar > 0.5) {
-        float norm_seg = (seg_idx + 0.5) / segs;
-        vec3 base_col = u_low;
-        if (u_state == 1) {
-            base_col = (seg_idx < 5.0) ? u_mid : u_high;
-        } else if (u_state == 2) {
-            base_col = u_accent;
-        } else if (seg_idx >= segs - 2.0) {
-            base_col = u_high;
-        } else if (seg_idx >= segs - 4.0) {
-            base_col = u_mid;
+    vec2 horizon_p = (v_uv - vec2(0.5, baseline)) * vec2(1.05, 2.25);
+    float horizon_glow = exp(-dot(horizon_p, horizon_p) * 2.8);
+    float amb_strength = 0.07 + 0.18 * bass + 0.045 * breath;
+    vec3 amb_col = (u_state == 1)
+        ? mix(u_mid, vec3(1.0, 0.34, 0.14), 0.45)
+        : ((u_state == 2) ? u_accent : mix(u_low, u_accent, 0.45));
+    col += amb_col * horizon_glow * amb_strength;
+
+    // Subtle horizontal scanlines + faint oscilloscope grid.
+    float px_y = v_uv.y * max(u_resolution.y, 48.0);
+    float scan = 0.96 + 0.04 * sin(px_y * 3.14159);
+    float grid_y = exp(-pow(abs(fract((v_uv.y - baseline) / bar_span * 4.0) - 0.5) * 2.0, 2.0) * 60.0);
+    float grid_x = exp(-pow(abs(fx - 0.5) * 2.0, 2.0) * 140.0);
+    float grid_mask = step(baseline, v_uv.y) * step(v_uv.y, top_y);
+    col += mix(u_accent, u_mid, 0.35) * (grid_y * 0.032 + grid_x * 0.012) * grid_mask;
+
+    // 2. Main spectrum zone (rounded glowing LED segments + cross-bar bloom).
+    if (v_uv.y >= baseline - 0.012) {
+        float h = clamp((v_uv.y - baseline) / bar_span, 0.0, 1.0);
+        float seg_pos = h * segs;
+        float seg_idx = floor(clamp(seg_pos, 0.0, segs - 1.0));
+        float fy = fract(seg_pos);
+        float seg_h = (seg_idx + 0.5) / segs;
+
+        // Cross-bar soft bloom from current + adjacent bars.
+        float halo = 0.0;
+        vec3 halo_col = vec3(0.0);
+        for (int off = -1; off <= 1; ++off) {
+            int nidx = idx + off;
+            if (nidx >= 0 && nidx < 14) {
+                float nlvl = get_level(nidx);
+                if (nlvl > 0.015) {
+                    float ncx = float(nidx) + 0.5;
+                    float dx = (bar_pos - ncx);
+                    float dy = max(0.0, h - nlvl);
+                    float falloff_x = exp(-dx * dx * 2.15);
+                    float falloff_y = exp(-dy * dy * 18.0) * (0.45 + 0.55 * smoothstep(0.0, max(nlvl, 0.02), h));
+                    float w = falloff_x * falloff_y * (0.14 + 0.24 * nlvl);
+                    halo += w;
+                    halo_col += bar_palette(min(h, nlvl), float(nidx)) * w;
+                }
+            }
+        }
+        col += halo_col * (0.95 + 0.15 * total_energy);
+
+        // Rounded LED segment SDF in cell space.
+        vec2 cell_p = vec2(fx - 0.5, fy - 0.5);
+        float cell_sd = sd_round_box(cell_p, vec2(0.39, 0.37), 0.11);
+        float cell_alpha = 1.0 - smoothstep(-aa_cell, aa_cell, cell_sd);
+
+        vec3 base_col = bar_palette(seg_h, fidx);
+        float lit_pos = lvl * segs;
+        float seg_fill = clamp(lit_pos - seg_idx, 0.0, 1.0);
+        float lit_alpha = smoothstep(0.04, 0.42, seg_fill);
+
+        if (v_uv.y >= baseline && v_uv.y <= top_y) {
+            // Subtle dark recessed slot for unlit segments.
+            vec3 off_col = mix(u_bg, base_col, 0.055);
+            float core = 0.78 + 0.34 * (1.0 - clamp(length(cell_p * vec2(1.4, 1.8)), 0.0, 1.0));
+            float bevel = 1.0 + 0.22 * smoothstep(0.0, 0.32, fy) * (1.0 - smoothstep(0.32, 0.55, fy));
+            float energy_boost = 0.92 + 0.22 * pow(max(seg_h, 0.0), 1.35);
+            vec3 lit_col = clamp(base_col * core * bevel * energy_boost, 0.0, 1.25);
+
+            // Inner LED brightness slightly intensifies near active tip.
+            float tip_dist = abs(h - lvl);
+            lit_col += base_col * exp(-tip_dist * tip_dist * 42.0) * 0.28 * step(0.03, lvl);
+
+            vec3 seg_col = mix(off_col, lit_col, lit_alpha);
+            col = mix(col, seg_col, cell_alpha);
+
+            // Soft tight inner bar glow outside rounded edge.
+            float edge_glow = exp(-max(cell_sd, 0.0) * 14.0) * lit_alpha;
+            col += base_col * edge_glow * 0.16;
         }
 
-        float lit_segs = floor(lvl * segs + 0.5);
-        if (seg_idx < lit_segs && in_seg > 0.5) {
-            float glow = 0.85 + 0.25 * (1.0 - abs(fx - 0.5) * 2.0);
-            col = clamp(base_col * glow, 0.0, 1.0);
-        } else if (lvl > 0.02) {
-            float dist = abs(v_uv.y - lvl);
-            col = mix(col, base_col, exp(-dist * 10.0) * 0.20);
+        // Glowing peak cap with gentle traveling shimmer.
+        if (pk > 0.015) {
+            float shimmer = 0.86 + 0.18 * sin(u_time * 5.2 - fidx * 0.65);
+            float pk_y = baseline + pk * bar_span;
+            vec2 pk_p = vec2(fx - 0.5, (v_uv.y - pk_y) / 0.042);
+            float pk_sd = sd_round_box(pk_p, vec2(0.39, 0.32), 0.14);
+            float pk_cap = 1.0 - smoothstep(-0.08, 0.10, pk_sd);
+            float pk_halo = exp(-abs(fx - 0.5) * 3.0) * exp(-abs(v_uv.y - pk_y) * 28.0);
+            vec3 pk_tint = mix(u_peak, bar_palette(pk, fidx), 0.22) * shimmer;
+            col += pk_tint * pk_halo * 0.42;
+            col = mix(col, clamp(pk_tint * 1.12, 0.0, 1.0), pk_cap);
         }
-
-        float pk_y = floor(pk * segs + 0.5) / segs;
-        if (pk > 0.01 && abs(v_uv.y - pk_y) < (1.0 / (segs * 3.2))) {
-            col = u_peak;
-        }
-        // Keep norm_seg referenced for strict GLSL compilers.
-        col = col + vec3(norm_seg * 0.0);
     }
 
-    gl_FragColor = vec4(col, 1.0);
+    // 3. Mirror floor reflection below baseline (~19% height).
+    if (v_uv.y < baseline) {
+        float depth = clamp((baseline - v_uv.y) / baseline, 0.0, 1.0);
+        float rh = depth * 0.62;
+        float rseg_pos = rh * segs;
+        float rfy = fract(rseg_pos);
+        float rseg_idx = floor(rseg_pos);
+        float rseg_h = (rseg_idx + 0.5) / segs;
+
+        vec2 rcell_p = vec2(fx - 0.5, rfy - 0.5);
+        float rcell_sd = sd_round_box(rcell_p, vec2(0.39, 0.37), 0.12);
+        float rcell_alpha = 1.0 - smoothstep(-aa_cell * 1.6, aa_cell * 1.9, rcell_sd);
+
+        float rlit = smoothstep(0.05, 0.45, clamp(lvl * segs - rseg_idx, 0.0, 1.0));
+        float fade = pow(max(1.0 - depth, 0.0), 2.15) * 0.46;
+        float ripple = 0.88 + 0.12 * sin(depth * 26.0 - u_time * 2.2 + fidx * 0.5);
+        vec3 refl_col = bar_palette(rseg_h, fidx);
+
+        // Floor sheen + reflected bar + subtle reflected bloom.
+        vec3 floor_bg = mix(u_bg * 0.72, amb_col * 0.16, (1.0 - depth) * (0.25 + 0.45 * bass));
+        col = mix(floor_bg, col, 0.25 * (1.0 - depth));
+        col += refl_col * rcell_alpha * rlit * fade * ripple;
+        col += refl_col * exp(-abs(fx - 0.5) * 2.6) * fade * lvl * 0.28;
+    }
+
+    // Crisp luminous baseline horizon line + idle breathing center dot.
+    float line_d = abs(v_uv.y - baseline);
+    float base_line = exp(-line_d * max(u_resolution.y * 0.55, 28.0));
+    float base_glow = exp(-line_d * 34.0);
+    float idle_pulse = (1.0 - total_energy) * (0.35 + 0.65 * breath);
+    vec3 line_col = mix(u_low, u_accent, 0.55);
+    if (u_state == 1) {
+        line_col = mix(u_mid, vec3(1.0, 0.42, 0.16), 0.5);
+    } else if (u_state == 2) {
+        line_col = u_accent;
+    }
+    col += line_col * (base_line * (0.32 + 0.45 * bass + 0.14 * idle_pulse) + base_glow * (0.09 + 0.14 * bass));
+
+    // Gentle scanline finish and clamp.
+    col *= scan;
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """
 
@@ -139,6 +293,9 @@ if QOpenGLWidget is not None:
             self._vbo: Optional[QOpenGLBuffer] = None
             self._attr_pos: int = -1
             self._u_state_loc: int = -1
+            self._u_time_loc: int = -1
+            self._u_res_loc: int = -1
+            self._start_mono: float = time.monotonic()
             self._failed = False
             self._ctx_connected = False
             self._levels: list[float] = [0.0] * 14
@@ -193,6 +350,8 @@ if QOpenGLWidget is not None:
             self._vbo = None
             self._attr_pos = -1
             self._u_state_loc = -1
+            self._u_time_loc = -1
+            self._u_res_loc = -1
             if prog is None and vbo is None:
                 return
             try:
@@ -249,6 +408,16 @@ if QOpenGLWidget is not None:
                 self._vbo = vbo
                 self._attr_pos = attr_pos
                 self._u_state_loc = prog.uniformLocation("u_state")
+                self._u_time_loc = prog.uniformLocation("u_time")
+                self._u_res_loc = prog.uniformLocation("u_resolution")
+                funcs = ctx.functions()
+                renderer = funcs.glGetString(0x1F01) or "unknown"  # GL_RENDERER
+                gl_ver = funcs.glGetString(0x1F02) or "unknown"    # GL_VERSION
+                if isinstance(renderer, bytes):
+                    renderer = renderer.decode("utf-8", "replace")
+                if isinstance(gl_ver, bytes):
+                    gl_ver = gl_ver.decode("utf-8", "replace")
+                logger.info("OpenGL spectrum shader active (renderer=%s, version=%s)", renderer, gl_ver)
             except Exception as exc:
                 self._fail(str(exc))
 
@@ -276,7 +445,9 @@ if QOpenGLWidget is not None:
                     return
                 funcs = ctx.functions()
                 dpr = float(self.devicePixelRatioF() or 1.0)
-                funcs.glViewport(0, 0, max(1, int(round(self.width() * dpr))), max(1, int(round(self.height() * dpr))))
+                pw = max(1, int(round(self.width() * dpr)))
+                ph = max(1, int(round(self.height() * dpr)))
+                funcs.glViewport(0, 0, pw, ph)
                 funcs.glClearColor(self._c_bg[0], self._c_bg[1], self._c_bg[2], 1.0)
                 funcs.glClear(0x00004000)  # GL_COLOR_BUFFER_BIT
                 if not prog.bind():
@@ -293,6 +464,11 @@ if QOpenGLWidget is not None:
                     if self._u_state_loc >= 0:
                         state_id = 1 if self._dj_state == "speaking" else (2 if self._dj_state == "thinking" else 0)
                         prog.setUniformValue1i(self._u_state_loc, state_id)
+                    if self._u_time_loc >= 0:
+                        elapsed = float((time.monotonic() - self._start_mono) % 1000.0)
+                        prog.setUniformValue1f(self._u_time_loc, elapsed)
+                    if self._u_res_loc >= 0:
+                        prog.setUniformValue(self._u_res_loc, float(pw), float(ph))
                     if not vbo.bind():
                         return
                     try:
