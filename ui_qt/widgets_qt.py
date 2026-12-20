@@ -1349,6 +1349,8 @@ class GraphicEqWidget(QFrame):
         self.toggled.emit(self._enabled)
 
     def _apply_preset(self, name: str) -> None:
+        self._pending_band = None
+        self._debounce.stop()
         gains = EQ_PRESETS[name]
         self._gains = list(gains)
         if not self._enabled and name != "FLAT":

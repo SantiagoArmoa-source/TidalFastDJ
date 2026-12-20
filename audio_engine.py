@@ -629,7 +629,12 @@ class AudioEngine:
 
     @property
     def volume(self) -> float:
-        return float(self.music_player.volume or 0.0)
+        if self._closed:
+            return 0.0
+        try:
+            return float(self.music_player.volume or 0.0)
+        except Exception:
+            return 0.0
 
     @property
     def voice_volume(self) -> float:

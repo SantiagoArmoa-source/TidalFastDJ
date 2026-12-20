@@ -384,10 +384,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lyrics.not_found": "No se encontraron letras para esta pista.",
         "lyrics.offline": "Sin conexión o servicio de letras no disponible.",
         "lyrics.plain_hint": "(Letra sin marcas de tiempo)",
-        # Diálogo modal legacy (SettingsDialog)
-        "dialog.settings_title": "TidalFast AI DJ — Ajustes y Memoria",
-        "dialog.settings_header": "AJUSTES Y MEMORIA A LARGO PLAZO",
-        "dialog.close": "Cerrar",
         # Estados / Mensajes del controlador
         "status.connecting_tidal": "Conectando con TIDAL...",
         "status.tidal_connected": "Conectado",
@@ -793,10 +789,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "lyrics.not_found": "No lyrics found for this track.",
         "lyrics.offline": "Offline or lyrics service unavailable.",
         "lyrics.plain_hint": "(Unsynced plain lyrics)",
-        # Legacy modal dialog (SettingsDialog)
-        "dialog.settings_title": "TidalFast AI DJ — Settings & Memory",
-        "dialog.settings_header": "SETTINGS & LONG-TERM MEMORY",
-        "dialog.close": "Close",
         # Controller status / messages
         "status.connecting_tidal": "Connecting to TIDAL...",
         "status.tidal_connected": "Connected",

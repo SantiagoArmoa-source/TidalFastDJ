@@ -2,7 +2,7 @@
 
 Implementa:
 - 8 pilares de curación + `pedido_usuario` y `vibe_fijada`.
-- Selección inteligente de pilares evitando los últimos 3 usados y ponderando por franja
+- Selección inteligente de pilares evitando los últimos 4 usados y ponderando por franja
   horaria con clamp para no perder exploración.
 - 5 modos de generación: inicio, continuidad, cambiar_vibe (temp 0.95 + ángulos creativos
   + género semilla secundario), vibe_fijada (LOCK) y pedido_manual.
@@ -452,10 +452,18 @@ Strict rules for the JSON response:
 def _resolve_persona_lang_bucket(voice_name: Optional[str], language: Optional[str] = None) -> str:
     lang = (language or "").strip().lower()
     v = (voice_name or "").strip().lower()
-    if lang.startswith("en") or (not lang and v.startswith("en")):
+    if lang.startswith("en"):
         return "en"
-    if lang.startswith("es") or (not lang and (v.startswith("es") or "elena" in v or "dalia" in v or "elvira" in v)):
+    if lang.startswith("es"):
         return "es"
+    if lang:
+        return "pt"
+    if not v or v.startswith("pt") or "francisca" in v or "thalita" in v:
+        return "pt"
+    if v.startswith("es") or "elena" in v or "dalia" in v or "elvira" in v:
+        return "es"
+    if v.startswith("en"):
+        return "en"
     return "pt"
 
 
@@ -647,16 +655,8 @@ def _sanitize_tts_script(
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", raw_text or "")
     text = re.sub(r"\*([^*]+)\*", r"\1", text)
     text = re.sub(r"[#*_`~<>|]", "", text)
-    lang = (language or "").strip().lower()
-    v = (voice_name or "").strip().lower()
-    if lang.startswith("en") or (not lang and v.startswith("en")):
-        amp_word = " and "
-    elif lang.startswith("es"):
-        amp_word = " y "
-    elif not v or v.startswith("pt") or "francisca" in v or "thalita" in v:
-        amp_word = " e "
-    else:
-        amp_word = " y "
+    bucket = _resolve_persona_lang_bucket(voice_name, language)
+    amp_word = " and " if bucket == "en" else (" y " if bucket == "es" else " e ")
     text = re.sub(r"\s*&\s*", amp_word, text)
     # Remover emojis / símbolos no textuales conservando letras acentuadas, `/` y puntuación básica
     text = re.sub(r"[^\w\s.,!?;:'\"áéíóúàâêîôûãõçñüÁÉÍÓÚÀÂÊÎÔÛÃÕÇÑÜ¡¿/\-]", "", text)
@@ -1414,7 +1414,8 @@ class DJBrain:
             raise BrainError("No hay modelos Gemini disponibles (todos en cooldown o deshabilitados).")
 
         last_exc: Optional[Exception] = None
-        primary_preferred = self._models[0] if self._models else models_to_try[0]
+        with self._lock:
+            primary_preferred = self._models[0] if self._models else models_to_try[0]
 
         for idx, model_name in enumerate(models_to_try):
             try:
@@ -1468,5 +1469,6 @@ class DJBrain:
                     continue
                 raise BrainError(f"Error en Gemini ({model_name}): {exc}") from exc
 
-        self.fallback_active = True
+        with self._lock:
+            self.fallback_active = True
         raise BrainError(f"Todos los modelos de Gemini fallaron temporalmente: {last_exc}") from last_exc

@@ -1038,13 +1038,14 @@ class TidalFastQtWindow(QMainWindow):
             return
 
         key = event.key()
+        no_mods = event.modifiers() == Qt.KeyboardModifier.NoModifier
         if key == Qt.Key.Key_Escape and self._mode == "mini":
             self._toggle_windowshade()
-        elif key == Qt.Key.Key_Space:
+        elif no_mods and key == Qt.Key.Key_Space:
             self.cb.on_play_pause()
-        elif key == Qt.Key.Key_N:
+        elif no_mods and key == Qt.Key.Key_N:
             self.cb.on_next_track()
-        elif key == Qt.Key.Key_D:
+        elif no_mods and key == Qt.Key.Key_D:
             self._handle_speak_now()
         else:
             super().keyPressEvent(event)
@@ -1076,12 +1077,14 @@ class TidalFastQtWindow(QMainWindow):
         super().changeEvent(event)
 
     def hideEvent(self, event) -> None:
-        self.dj_console.set_window_visible(False)
+        if hasattr(self, "dj_console"):
+            self.dj_console.set_window_visible(False)
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self.dj_console.set_window_visible(True)
+        if hasattr(self, "dj_console"):
+            self.dj_console.set_window_visible(True)
 
     # ------------------------------------------------------------------
     # Navegación y Renderizado Virtualizado
@@ -2089,8 +2092,16 @@ class TidalFastQtWindow(QMainWindow):
         if app is not None:
             app.removeEventFilter(self)
         try:
-            self.dj_console.set_window_visible(False)
-            self.settings_view.close_resources()
+            if hasattr(self, "dj_console"):
+                try:
+                    self.dj_console.set_window_visible(False)
+                except Exception:
+                    pass
+            if hasattr(self, "settings_view"):
+                try:
+                    self.settings_view.close_resources()
+                except Exception:
+                    pass
             if self.tray_icon is not None:
                 try:
                     self.tray_icon.hide()
@@ -2099,7 +2110,10 @@ class TidalFastQtWindow(QMainWindow):
                     pass
                 self.tray_icon = None
         finally:
-            self.covers.close()
+            try:
+                self.covers.close()
+            except Exception:
+                pass
             try:
                 self.cb.on_close()
             except Exception:

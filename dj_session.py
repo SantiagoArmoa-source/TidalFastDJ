@@ -347,9 +347,6 @@ class DJSession:
             self._set_state(prev_state, f"Cambiando stream a {nice_name}...")
             new_stream = self.tidal.get_track_stream(track_id)
 
-            with self._lock:
-                self._current_stream = new_stream
-
             self.audio.play_music(
                 new_stream.url,
                 is_dash=new_stream.is_dash,
@@ -357,6 +354,8 @@ class DJSession:
                 start_seconds=pos,
                 start_paused=was_paused,
             )
+            with self._lock:
+                self._current_stream = new_stream
 
             if block is not None and 0 <= idx < len(block.tracks):
                 self._emit_block_and_track(block, new_stream, idx)
@@ -880,19 +879,21 @@ class DJSession:
         self._emit_sleep_timer_state()
 
         # Safeguard 1: detener cualquier locución del DJ antes de iniciar el fade-out
-        self.voice.stop_speaking()
-        did_pause = self.audio.fade_out_and_pause(
-            fade_seconds,
-            cancel_check=lambda: self._stop_event.is_set() or cancel_ev.is_set(),
-        )
-
-        with self._lock:
-            if expected_gen == self._sleep_timer_gen:
-                self._sleep_fading = False
-                self._sleep_mode = "off"
-                self._sleep_deadline_mono = None
-                self._sleep_timer = None
-        self._emit_sleep_timer_state()
+        did_pause = False
+        try:
+            self.voice.stop_speaking()
+            did_pause = self.audio.fade_out_and_pause(
+                fade_seconds,
+                cancel_check=lambda: self._stop_event.is_set() or cancel_ev.is_set(),
+            )
+        finally:
+            with self._lock:
+                if expected_gen == self._sleep_timer_gen:
+                    self._sleep_fading = False
+                    self._sleep_mode = "off"
+                    self._sleep_deadline_mono = None
+                    self._sleep_timer = None
+            self._emit_sleep_timer_state()
         if did_pause and not self._stop_event.is_set() and not cancel_ev.is_set():
             self._set_state("paused", "Temporizador finalizado · En pausa")
 
@@ -1331,6 +1332,9 @@ class DJSession:
         candidate_pairs = [(c.artist, c.title) for c in plan.tracks]
 
         # Resolución 3-pasadas en TIDAL y síntesis Edge TTS EN PARALELO
+        voice_path: Optional[Path] = None
+        resolved_tracks = []
+        tracks_failed = False
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="TidalFast-Block") as pool:
             tracks_future = pool.submit(
                 self.tidal.resolve_block_tracks,
@@ -1342,8 +1346,24 @@ class DJSession:
             )
             voice_future = pool.submit(self.voice.synthesize, plan.script)
 
-            resolved_tracks = tracks_future.result()
-            voice_path: Optional[Path] = None
+            try:
+                resolved_tracks = tracks_future.result()
+            except Exception:
+                tracks_failed = True
+                voice_future.cancel()
+                raise
+            finally:
+                if tracks_failed:
+                    try:
+                        orphan_voice = voice_future.result()
+                    except Exception:
+                        orphan_voice = None
+                    if orphan_voice is not None:
+                        try:
+                            Path(orphan_voice).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
             try:
                 voice_path = voice_future.result()
             except Exception as exc:
@@ -1351,6 +1371,11 @@ class DJSession:
                 self._set_state("playing", f"Aviso voz TTS: {exc}")
 
         if not resolved_tracks:
+            if voice_path is not None:
+                try:
+                    Path(voice_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise RuntimeError("No se pudieron resolver canciones válidas en TIDAL para este bloque.")
 
         return CuratedBlock(
@@ -1730,18 +1755,26 @@ class DJSession:
 
         # 1. Detectar escucha completada (≥72% de duración)
         if not completed and dur >= 20.0 and (pos / dur) >= COMPLETION_RATIO_THRESHOLD:
+            do_credit = False
             with self._lock:
-                self._track_completed_credited = True
-            meta = stream.metadata
-            self.memory.record_track_completed(
-                meta.track_id,
-                meta.title,
-                meta.artist,
-                vibe_tag=block.vibe_tag,
-                pillar=block.pillar,
-            )
-            self._emit_stats()
-            logger.info("Tema completado (>=72%%): %s - %s (+15 XP)", meta.artist, meta.title)
+                if (
+                    self._current_stream is stream
+                    and self._block_generation == gen
+                    and not self._track_completed_credited
+                ):
+                    self._track_completed_credited = True
+                    do_credit = True
+            if do_credit:
+                meta = stream.metadata
+                self.memory.record_track_completed(
+                    meta.track_id,
+                    meta.title,
+                    meta.artist,
+                    vibe_tag=block.vibe_tag,
+                    pillar=block.pillar,
+                )
+                self._emit_stats()
+                logger.info("Tema completado (>=72%%): %s - %s (+15 XP)", meta.artist, meta.title)
 
         # En Modo Reproductor Puro (AUTO DJ OFF), nunca invocamos a Gemini ni precargamos bloques IA
         if not self.auto_dj or self.brain is None:
@@ -1882,6 +1915,8 @@ class DJSession:
             self._set_state("idle", "Fin de la lista · Elige otra en 🔍 EXP o activa AUTO DJ")
         elif not already_triggered:
             with self._lock:
+                if self._block_generation != gen or self._auto_advance_triggered_gen == gen:
+                    return
                 self._auto_advance_triggered_gen = gen
             next_mode = "vibe_fijada" if self.vibe_locked else "continuidad"
             ok = self._run_block_transition(mode=next_mode, use_prefetch=True)
