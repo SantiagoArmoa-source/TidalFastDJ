@@ -229,6 +229,7 @@ class SettingsViewWidget(QWidget):
             (self.lbl_page_title, "settings.title"),
             (self.btn_tidal_reconnect, "settings.tidal_reconnect"),
             (self.btn_tidal_logout, "settings.tidal_logout"),
+            (self.chk_sync_likes_tidal, "settings.sync_likes_tidal"),
             (self.lbl_gemini_key, "settings.gemini_key_label"),
             (self.lbl_gemini_model, "settings.gemini_model_label"),
             (self.btn_test_gemini_model, "settings.gemini_test_btn"),
@@ -379,6 +380,8 @@ class SettingsViewWidget(QWidget):
             self._ensure_gemini_model_selected(cur_model)
         with _blocked_signals(self.chk_gemini_fallback):
             self.chk_gemini_fallback.setChecked(bool(data.get("gemini_auto_fallback", True)))
+        with _blocked_signals(self.chk_sync_likes_tidal):
+            self.chk_sync_likes_tidal.setChecked(bool(data.get("sync_likes_to_tidal", False)))
         self.refresh_stats(data)
 
         self.sync_quality(str(data.get("audio_quality", self._ui.active_quality())).strip().upper())
@@ -518,6 +521,10 @@ class SettingsViewWidget(QWidget):
     def _on_gemini_fallback_toggled(self, enabled: bool) -> None:
         if self._ui.cb.on_gemini_auto_fallback_change is not None:
             self._ui.cb.on_gemini_auto_fallback_change(bool(enabled))
+
+    def _on_sync_likes_toggled(self, enabled: bool) -> None:
+        if self._ui.cb.on_sync_likes_change is not None:
+            self._ui.cb.on_sync_likes_change(bool(enabled))
 
     def load_gemini_models_async(self) -> None:
         if self._closed:

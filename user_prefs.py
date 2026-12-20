@@ -57,6 +57,7 @@ PUBLIC_PREF_KEYS: frozenset[str] = frozenset(
         "language",
         "close_to_tray",
         "gemini_auto_fallback",
+        "sync_likes_to_tidal",
     }
 )
 
@@ -130,6 +131,7 @@ class UserPreferences:
         self.language: str = DEFAULT_LANGUAGE
         self.close_to_tray: bool = True
         self.gemini_auto_fallback: bool = True
+        self.sync_likes_to_tidal: bool = False
 
         self.load()
 
@@ -223,6 +225,8 @@ class UserPreferences:
                 self.close_to_tray = raw["close_to_tray"]
             if isinstance(raw.get("gemini_auto_fallback"), bool):
                 self.gemini_auto_fallback = raw["gemini_auto_fallback"]
+            if isinstance(raw.get("sync_likes_to_tidal"), bool):
+                self.sync_likes_to_tidal = raw["sync_likes_to_tidal"]
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
@@ -248,6 +252,7 @@ class UserPreferences:
             "language": self.language,
             "close_to_tray": self.close_to_tray,
             "gemini_auto_fallback": self.gemini_auto_fallback,
+            "sync_likes_to_tidal": self.sync_likes_to_tidal,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -339,6 +344,7 @@ class UserPreferences:
                     "wasapi_exclusive",
                     "close_to_tray",
                     "gemini_auto_fallback",
+                    "sync_likes_to_tidal",
                 ):
                     if isinstance(val, bool):
                         setattr(self, key, val)

@@ -86,6 +86,13 @@ class DesktopCallbacks:
     on_get_runtime_cache_stats: Optional[Callable[[], dict[str, Any]]] = None
     on_gemini_auto_fallback_change: Optional[Callable[[bool], None]] = None
     on_gemini_models_discovered: Optional[Callable[[list[str]], None]] = None
+    on_queue_next: Optional[Callable[["TrackMetadata"], None]] = None
+    on_queue_end: Optional[Callable[["TrackMetadata"], None]] = None
+    on_queue_remove: Optional[Callable[[int], None]] = None
+    on_queue_clear: Optional[Callable[[], None]] = None
+    on_sleep_timer_change: Optional[Callable[[str], None]] = None
+    on_sync_likes_change: Optional[Callable[[bool], None]] = None
+    on_save_block_playlist: Optional[Callable[[], None]] = None
 
 
 def _format_mmss(seconds: float) -> str:

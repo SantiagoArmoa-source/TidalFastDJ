@@ -138,6 +138,8 @@ class TidalFastQtApp:
         )
         self.voice.set_custom_voices(self.prefs.custom_voices)
         self.voice.set_muted(self.prefs.dj_muted)
+        self._saving_playlist_lock = threading.Lock()
+        self._saving_playlist = False
 
         self.skin_manager = SkinManager()
         try:
@@ -230,6 +232,13 @@ class TidalFastQtApp:
                 on_get_runtime_cache_stats=self._handle_get_runtime_cache_stats,
                 on_gemini_auto_fallback_change=self._handle_gemini_auto_fallback_change,
                 on_gemini_models_discovered=self._handle_gemini_models_discovered,
+                on_queue_next=self._handle_queue_next,
+                on_queue_end=self._handle_queue_end,
+                on_queue_remove=self._handle_queue_remove,
+                on_queue_clear=self._handle_queue_clear,
+                on_sleep_timer_change=self._handle_sleep_timer_change,
+                on_sync_likes_change=self._handle_sync_likes_change,
+                on_save_block_playlist=self._handle_save_block_playlist,
             ),
         )
 
@@ -291,12 +300,15 @@ class TidalFastQtApp:
                 voice=self.voice,
                 tracks_per_block=self.prefs.tracks_per_block,
                 auto_dj=auto_dj_default,
+                sync_likes_to_tidal=bool(getattr(self.prefs, "sync_likes_to_tidal", False)),
                 on_state_change=self._on_session_state,
                 on_block_change=self._on_session_block,
                 on_track_change=self._on_session_track,
                 on_stats_change=self.ui.set_stats,
                 on_script_change=self.ui.set_script,
                 on_auto_dj_change=self._on_session_auto_dj,
+                on_queue_change=self.ui.set_queue_state,
+                on_sleep_timer_change=self.ui.set_sleep_timer_state,
             )
             self.ui.set_auto_dj(auto_dj_default)
 
@@ -751,6 +763,7 @@ class TidalFastQtApp:
             "eq_gains": list(self.prefs.eq_gains),
             "language": getattr(self.prefs, "language", "es"),
             "close_to_tray": getattr(self.prefs, "close_to_tray", True),
+            "sync_likes_to_tidal": bool(getattr(self.prefs, "sync_likes_to_tidal", False)),
         }
 
     def _handle_load_home(self) -> None:
@@ -920,6 +933,73 @@ class TidalFastQtApp:
 
         self._pool.submit(_play)
 
+    def _handle_queue_next(self, track: TrackMetadata) -> None:
+        if not self._closing and self.session is not None:
+            self.session.enqueue_next(track)
+
+    def _handle_queue_end(self, track: TrackMetadata) -> None:
+        if not self._closing and self.session is not None:
+            self.session.enqueue_end(track)
+
+    def _handle_queue_remove(self, index: int) -> None:
+        if not self._closing and self.session is not None:
+            self.session.remove_from_queue(index)
+
+    def _handle_queue_clear(self) -> None:
+        if not self._closing and self.session is not None:
+            self.session.clear_manual_queue()
+
+    def _handle_sleep_timer_change(self, mode: str) -> None:
+        if not self._closing and self.session is not None:
+            try:
+                self.session.set_sleep_timer(mode)
+            except ValueError as exc:
+                logger.warning("Preset de sleep timer inválido: %s", exc)
+
+    def _handle_sync_likes_change(self, enabled: bool) -> None:
+        if self._closing:
+            return
+        flag = bool(enabled)
+        self.prefs.update(sync_likes_to_tidal=flag, immediate=True)
+        if self.session is not None:
+            self.session.set_sync_likes_to_tidal(flag)
+
+    def _handle_save_block_playlist(self) -> None:
+        if self._closing or self.session is None:
+            return
+        # Safeguard 2: evitar playlists duplicadas por doble clic rápido
+        with self._saving_playlist_lock:
+            if self._saving_playlist:
+                return
+            self._saving_playlist = True
+        self.ui.set_save_playlist_busy(True)
+        self.ui.set_dj_state(self.session.state, tr("dj.save_playlist_saving"))
+
+        def _worker() -> None:
+            try:
+                assert self.session is not None
+                pl = self.session.save_current_block_as_playlist()
+                if not self._closing:
+                    self.ui.set_dj_state(
+                        self.session.state,
+                        tr("dj.save_playlist_ok", title=pl.title, count=pl.num_tracks),
+                    )
+                    self._load_sidebar_playlists_async()
+            except Exception as exc:
+                logger.warning("No se pudo guardar el bloque como playlist en TIDAL: %s", exc)
+                if not self._closing and self.session is not None:
+                    self.ui.set_dj_state(
+                        self.session.state,
+                        tr("dj.save_playlist_err", error=exc),
+                    )
+            finally:
+                with self._saving_playlist_lock:
+                    self._saving_playlist = False
+                if not self._closing:
+                    self.ui.set_save_playlist_busy(False)
+
+        self._pool.submit(_worker)
+
     def _poll_audio_status(self) -> None:
         if self._closing:
             return
@@ -933,6 +1013,10 @@ class TidalFastQtApp:
                 volume=st["base_volume"],
                 dj_volume=st["voice_volume"],
             )
+            if self.session is not None:
+                sleep_st = self.session.get_sleep_timer_state()
+                if sleep_st.get("active"):
+                    self.ui.set_sleep_timer_state(sleep_st)
         except Exception:
             logger.debug("Error leyendo estado de audio en polling Qt", exc_info=True)
 

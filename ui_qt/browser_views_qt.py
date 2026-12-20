@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QListView,
+    QMenu,
     QScrollArea,
     QStackedWidget,
     QTableView,
@@ -154,6 +155,29 @@ def make_cards_listview(
     return lv
 
 
+def attach_track_context_menu(win: "TidalFastQtWindow", tv: QTableView, model: TrackTableModel) -> None:
+    """Agrega menú contextual 'Reproducir a continuación' / 'Añadir a la cola' a una tabla de pistas."""
+    tv.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+    def _on_menu(pos: QPoint) -> None:
+        idx = tv.indexAt(pos)
+        if not idx.isValid():
+            return
+        track = model.track_at(idx.row())
+        if track is None:
+            return
+        menu = QMenu(tv)
+        act_next = menu.addAction(tr("queue.play_next"))
+        act_end = menu.addAction(tr("queue.add_to_queue"))
+        chosen = menu.exec(tv.viewport().mapToGlobal(pos))
+        if chosen is act_next and win.cb.on_queue_next is not None:
+            win.cb.on_queue_next(track)
+        elif chosen is act_end and win.cb.on_queue_end is not None:
+            win.cb.on_queue_end(track)
+
+    tv.customContextMenuRequested.connect(_on_menu)
+
+
 def add_track_section(
     win: "TidalFastQtWindow",
     layout: QVBoxLayout,
@@ -170,6 +194,7 @@ def add_track_section(
     tv = make_track_table(t_model)
     tv.setFixedHeight(min(max_h, max(120, len(sliced) * 32 + 30)))
     tv.clicked.connect(lambda idx, m=t_model, st=source_title: win._play_from_table(m, idx, st))
+    attach_track_context_menu(win, tv, t_model)
     layout.addWidget(tv)
 
 
@@ -228,6 +253,7 @@ def build_collection_page(
     win.col_tracks_view.clicked.connect(
         lambda idx: win._play_from_table(win.col_tracks_model, idx, tr("collection.favorites_sub"))
     )
+    attach_track_context_menu(win, win.col_tracks_view, win.col_tracks_model)
     win.col_inner_stack.addWidget(win.col_tracks_view)
     col_lay.addWidget(win.col_inner_stack, 1)
     win.stack.addWidget(win.collection_page)
@@ -272,6 +298,7 @@ def build_detail_page(win: "TidalFastQtWindow", skin: Skin) -> None:
     win.det_tracks_view.clicked.connect(
         lambda idx: win._play_from_table(win.det_tracks_model, idx, win._detail_title)
     )
+    attach_track_context_menu(win, win.det_tracks_view, win.det_tracks_model)
     det_lay.addWidget(win.det_tracks_view, 1)
     win.stack.addWidget(win.detail_page)
 

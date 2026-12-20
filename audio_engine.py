@@ -429,6 +429,39 @@ class AudioEngine:
         self.music_player.stop()
         self._cleanup_temp_mpd()
 
+    def fade_out_and_pause(
+        self,
+        duration_seconds: float = 4.0,
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Atenúa el volumen con smoothstep, pausa y restaura `_base_volume` para el próximo play."""
+        def _aborted() -> bool:
+            return self._closed or (cancel_check is not None and cancel_check())
+
+        with self._state_lock:
+            if _aborted():
+                return False
+            base_vol = self._base_volume
+            raw_now = self.music_player.volume
+            start_vol = float(raw_now) if raw_now is not None else base_vol
+
+        self._ramp_music_volume(start_vol, 0.0, duration_seconds, cancel_check=_aborted)
+
+        if _aborted():
+            with self._state_lock:
+                if not self._closed and not self._is_ducking:
+                    self.music_player.volume = self._base_volume
+            return False
+
+        try:
+            self.pause()
+        finally:
+            with self._state_lock:
+                if not self._closed and not self._is_ducking:
+                    self.music_player.volume = self._base_volume
+        return True
+
     def stop_voice(self) -> None:
         """Corta instantáneamente la voz del DJ y libera cualquier ducking en curso."""
         with self._state_lock:

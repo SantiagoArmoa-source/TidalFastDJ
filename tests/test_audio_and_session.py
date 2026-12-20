@@ -459,6 +459,235 @@ class AudioAndSessionTests(unittest.TestCase):
                 self.assertTrue(target.is_file())
                 self.assertLessEqual(len(list(cache_dir.glob("*.mp3"))), MAX_CACHED_MP3)
 
+    def test_manual_queue_ordering_drain_before_block_and_peek_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.db") as mem:
+            tidal = MagicMock()
+            audio = MagicMock()
+            audio.is_playing = True
+            audio.get_status.return_value = {"idle": False, "paused": False, "position": 40.0, "duration": 200.0}
+            voice = MagicMock()
+            voice.muted = True
+
+            tr_b1 = TrackMetadata(1, "Block 1", "A", "Alb", 180, None)
+            tr_b2 = TrackMetadata(2, "Block 2", "B", "Alb", 180, None)
+            tr_q1 = TrackMetadata(10, "Queue End", "Q1", "Alb", 180, None)
+            tr_q2 = TrackMetadata(20, "Queue Next", "Q2", "Alb", 180, None)
+
+            def _stream(tid: int) -> StreamInfo:
+                mapping = {1: tr_b1, 2: tr_b2, 10: tr_q1, 20: tr_q2}
+                return StreamInfo(f"https://{tid}", False, None, "audio/flac", "LOSSLESS", 16, 44100, mapping[tid])
+
+            tidal.get_track_stream.side_effect = _stream
+            tidal.preferred_quality_name = "LOSSLESS"
+
+            queue_events: list[list[int]] = []
+            sess = dj_session.DJSession(
+                tidal=tidal,
+                audio=audio,
+                memory=mem,
+                brain=None,
+                voice=voice,
+                auto_dj=False,
+                on_queue_change=lambda items: queue_events.append([t.track_id for t in items]),
+            )
+            try:
+                block = dj_session.CuratedBlock("Mix", "TAG", "p", "Hi", [tr_b1, tr_b2], None, "inicio")
+                sess._current_block = block
+                sess._current_index = 0
+                sess._current_stream = _stream(1)
+                sess._block_generation = 1
+
+                sess.enqueue_end(tr_q1)
+                sess.enqueue_next(tr_q2)
+                self.assertEqual([t.track_id for t in sess.get_manual_queue()], [20, 10])
+                # _peek_next_track_unlocked prioriza la cola manual (preloader)
+                self.assertEqual(sess._peek_next_track_unlocked().track_id, 20)
+
+                # next_track drena primero Q2, luego Q1, sin mutar _current_block/_current_index
+                sess.next_track()
+                self.assertEqual(sess._current_stream.metadata.track_id, 20)
+                self.assertEqual(sess._current_index, 0)
+                self.assertIs(sess._current_block, block)
+
+                sess._on_audio_eof()
+                self.assertEqual(sess._current_stream.metadata.track_id, 10)
+                self.assertEqual(sess._current_index, 0)
+                self.assertEqual(sess.get_manual_queue(), [])
+
+                # Una vez vacía la cola, retoma el índice siguiente del bloque activo (tr_b2)
+                sess._on_audio_eof()
+                self.assertEqual(sess._current_stream.metadata.track_id, 2)
+                self.assertEqual(sess._current_index, 1)
+
+                # remove_from_queue y clear_manual_queue
+                sess.enqueue_end(tr_q1)
+                sess.enqueue_end(tr_q2)
+                removed = sess.remove_from_queue(0)
+                self.assertEqual(removed.track_id, 10)
+                self.assertEqual(sess.clear_manual_queue(), 1)
+                self.assertEqual(sess.get_manual_queue(), [])
+                self.assertTrue(queue_events)
+            finally:
+                sess.shutdown()
+
+    def test_sleep_timer_time_and_end_of_block_fade_restore_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.db") as mem:
+            tidal = MagicMock()
+            audio = MagicMock()
+            audio.is_playing = True
+            audio.get_status.return_value = {"idle": False, "paused": False, "position": 10.0, "duration": 180.0}
+            audio.fade_out_and_pause.return_value = True
+            voice = MagicMock()
+            voice.muted = True
+
+            events: list[dict] = []
+            sess = dj_session.DJSession(
+                tidal=tidal,
+                audio=audio,
+                memory=mem,
+                brain=None,
+                voice=voice,
+                auto_dj=False,
+                on_sleep_timer_change=lambda st: events.append(dict(st)),
+            )
+            try:
+                # 1) Expiración por tiempo llama voice.stop_speaking() y fade_out_and_pause()
+                sess.set_sleep_timer("15m", duration_seconds=0.05, fade_seconds=0.0)
+                self.assertTrue(sess.get_sleep_timer_state()["active"])
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and sess.get_sleep_timer_state()["active"]:
+                    time.sleep(0.01)
+                self.assertFalse(sess.get_sleep_timer_state()["active"])
+                voice.stop_speaking.assert_called()
+                audio.fade_out_and_pause.assert_called()
+
+                # 2) Cancelación explícita impide expiración
+                audio.fade_out_and_pause.reset_mock()
+                sess.set_sleep_timer("15m", duration_seconds=0.15, fade_seconds=0.0)
+                sess.cancel_sleep_timer()
+                self.assertFalse(sess.get_sleep_timer_state()["active"])
+                time.sleep(0.2)
+                audio.fade_out_and_pause.assert_not_called()
+
+                # 3) Fin del bloque actual dispara fade-out al terminar el último tema
+                tr1 = TrackMetadata(1, "Last Track", "Art", "Alb", 180, None)
+                sess._current_block = dj_session.CuratedBlock("B", "TAG", "p", "Hi", [tr1], None, "inicio")
+                sess._current_index = 0
+                sess._block_generation = 1
+                sess.set_sleep_timer("end_of_block", fade_seconds=0.0)
+                sess._on_audio_eof()
+                audio.fade_out_and_pause.assert_called_once()
+                self.assertFalse(sess.get_sleep_timer_state()["active"])
+
+                # 4) shutdown() cancela timer pendiente
+                audio.fade_out_and_pause.reset_mock()
+                sess.set_sleep_timer("30m", duration_seconds=0.15, fade_seconds=0.0)
+                sess.shutdown()
+                self.assertFalse(sess.get_sleep_timer_state()["active"])
+                time.sleep(0.2)
+                audio.fade_out_and_pause.assert_not_called()
+            finally:
+                sess.shutdown()
+
+    def test_audio_engine_fade_out_and_pause_restores_base_volume_and_cancels(self) -> None:
+        eng = AudioEngine.__new__(AudioEngine)
+        eng._state_lock = threading.Lock()
+        eng._closed = False
+        eng._is_ducking = False
+        eng._base_volume = 78.0
+        eng.music_player = MagicMock()
+        eng.music_player.volume = 78.0
+        eng.music_player.pause = False
+
+        # Fade normal: pausa y restaura _base_volume
+        with patch("audio_engine.time.sleep", return_value=None):
+            ok = eng.fade_out_and_pause(duration_seconds=0.05)
+        self.assertTrue(ok)
+        self.assertTrue(eng.music_player.pause)
+        self.assertEqual(eng.music_player.volume, 78.0)
+
+        # Fade cancelado: no pausa y restaura _base_volume
+        eng.music_player.pause = False
+        eng.music_player.volume = 78.0
+        calls = {"n": 0}
+
+        def _cancel() -> bool:
+            calls["n"] += 1
+            return calls["n"] >= 3
+
+        with patch("audio_engine.time.sleep", return_value=None):
+            ok2 = eng.fade_out_and_pause(duration_seconds=0.05, cancel_check=_cancel)
+        self.assertFalse(ok2)
+        self.assertFalse(eng.music_player.pause)
+        self.assertEqual(eng.music_player.volume, 78.0)
+
+    def test_sync_likes_to_tidal_opt_in_and_save_block_playlist(self) -> None:
+        from tidal_engine import PlaylistSummary, TidalEngineError
+
+        with tempfile.TemporaryDirectory() as tmp, dj_memory.DJMemory(path=Path(tmp) / "mem.db") as mem:
+            tidal = MagicMock()
+            audio = MagicMock()
+            voice = MagicMock()
+            tr1 = TrackMetadata(101, "Song One", "Artist One", "Alb", 180, None)
+            tr2 = TrackMetadata(102, "Song Two", "Artist Two", "Alb", 180, None)
+            stream1 = StreamInfo("https://1", False, None, "audio/flac", "LOSSLESS", 16, 44100, tr1)
+
+            sess = dj_session.DJSession(
+                tidal=tidal,
+                audio=audio,
+                memory=mem,
+                brain=None,
+                voice=voice,
+                auto_dj=False,
+                sync_likes_to_tidal=False,
+            )
+            try:
+                sess._current_block = dj_session.CuratedBlock("Night Mix", "NIGHT", "p", "Hi", [tr1, tr2], None, "inicio")
+                sess._current_stream = stream1
+
+                # Off por defecto: suma XP local y NO llama TIDAL
+                sess.like_current_track()
+                time.sleep(0.05)
+                self.assertEqual(mem.get_stats()["likes_count"], 1)
+                tidal.add_favorite_track.assert_not_called()
+
+                # On: llama add_favorite_track en segundo plano
+                sync_done = threading.Event()
+                tidal.add_favorite_track.side_effect = lambda _tid: (sync_done.set(), True)[1]
+                sess.set_sync_likes_to_tidal(True)
+                sess.like_current_track()
+                self.assertTrue(sync_done.wait(timeout=2.0))
+                tidal.add_favorite_track.assert_called_once_with(101)
+
+                # Si la API falla, conserva XP local y no lanza excepción
+                fail_done = threading.Event()
+                statuses: list[str] = []
+                sess.on_state_change = lambda _st, msg: statuses.append(msg)
+
+                def _fail(_tid):
+                    fail_done.set()
+                    raise TidalEngineError("network down")
+
+                tidal.add_favorite_track.side_effect = _fail
+                xp_before = mem.xp
+                sess.like_current_track()
+                self.assertTrue(fail_done.wait(timeout=2.0))
+                time.sleep(0.05)
+                self.assertGreater(mem.xp, xp_before)
+                self.assertTrue(any("sync TIDAL falló" in s for s in statuses))
+
+                # Guardar bloque actual como playlist
+                tidal.create_playlist_from_tracks.return_value = PlaylistSummary("pl-9", "Night Mix", "Me", 2)
+                pl = sess.save_current_block_as_playlist()
+                self.assertEqual(pl.playlist_id, "pl-9")
+                tidal.create_playlist_from_tracks.assert_called_once_with(
+                    "Night Mix",
+                    "TidalFast AI DJ · NIGHT",
+                    [101, 102],
+                )
+            finally:
+                sess.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -199,6 +199,25 @@ class ConfigAndPrefsTests(unittest.TestCase):
             finally:
                 prefs.close()
 
+    def test_user_prefs_sync_likes_to_tidal_default_false_and_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "prefs.json"
+            prefs = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertFalse(prefs.sync_likes_to_tidal)
+                prefs.update(immediate=True, sync_likes_to_tidal="not_a_bool")
+                self.assertFalse(prefs.sync_likes_to_tidal)
+                prefs.update(immediate=True, sync_likes_to_tidal=True)
+                self.assertTrue(prefs.sync_likes_to_tidal)
+            finally:
+                prefs.close()
+
+            reloaded = user_prefs.UserPreferences(file_path=pfile)
+            try:
+                self.assertTrue(reloaded.sync_likes_to_tidal)
+            finally:
+                reloaded.close()
+
 
 if __name__ == "__main__":
     unittest.main()

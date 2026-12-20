@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from i18n import tr
 from skin_manager import Skin
-from ui.callbacks import _format_mmss
+from ui.callbacks import _clip, _format_mmss
 from ui_qt.models import BlockPlaylistModel
 from ui_qt.widgets_qt import (
     GraphicEqWidget,
@@ -64,6 +64,10 @@ class DJConsoleWidget(QWidget):
     zoom_cycled = Signal()
     mood_submitted = Signal(str)
     playlist_jumped = Signal(int)
+    save_playlist_requested = Signal()
+    queue_remove_requested = Signal(int)
+    queue_clear_requested = Signal()
+    sleep_timer_selected = Signal(str)
 
     def __init__(
         self,
@@ -93,6 +97,9 @@ class DJConsoleWidget(QWidget):
         self._has_custom_tag = False
         self._has_custom_status = False
         self._has_custom_script = False
+        self._queue_items: list[object] = []
+        self._sleep_state: dict[str, object] = {"mode": "off", "active": False, "remaining_seconds": None}
+        self._save_playlist_busy: bool = False
 
         self._marquee_timer = QTimer(self)
         self._marquee_timer.setInterval(260)
@@ -293,8 +300,28 @@ class DJConsoleWidget(QWidget):
         self.btn_pl_nope = make_button(tr("dj.btn_pl_nope"), obj_name="DangerButton")
         self.btn_pl_vibe = make_button(tr("dj.btn_pl_vibe"))
         self.btn_pl_stop = make_button(tr("dj.btn_pl_stop"))
+        self.btn_save_playlist = make_button(
+            tr("dj.btn_save_playlist"),
+            tooltip=tr("dj.btn_save_playlist_tooltip"),
+            slot=self.save_playlist_requested.emit,
+        )
+        self.btn_queue_menu, self.queue_menu = _popup_tool_btn(tr("queue.badge", count=0))
+        self.btn_queue_menu.setToolTip(tr("queue.tooltip"))
+        self.queue_menu.aboutToShow.connect(self._rebuild_queue_menu)
+        self.btn_queue_menu.setVisible(False)
+        self.btn_sleep_timer, self.sleep_timer_menu = _popup_tool_btn(tr("sleep.label_off"))
+        self.btn_sleep_timer.setToolTip(tr("sleep.tooltip"))
+        self.sleep_timer_menu.aboutToShow.connect(self._rebuild_sleep_timer_menu)
         self.pl_counter_lbl = make_lcd_label(tr("dj.affinities_counter", pos="00:00", dur="00:00", count=0))
-        for b in (self.btn_pl_xp, self.btn_pl_nope, self.btn_pl_vibe, self.btn_pl_stop):
+        for b in (
+            self.btn_pl_xp,
+            self.btn_pl_nope,
+            self.btn_pl_vibe,
+            self.btn_pl_stop,
+            self.btn_save_playlist,
+            self.btn_queue_menu,
+            self.btn_sleep_timer,
+        ):
             pl_footer.addWidget(b)
         pl_footer.addStretch(1)
         pl_footer.addWidget(self.pl_counter_lbl)
@@ -398,6 +425,7 @@ class DJConsoleWidget(QWidget):
             (self.btn_pl_nope, "dj.btn_pl_nope"),
             (self.btn_pl_vibe, "dj.btn_pl_vibe"),
             (self.btn_pl_stop, "dj.btn_pl_stop"),
+            (self.btn_save_playlist, "dj.btn_save_playlist"),
         ):
             w.setText(tr(key))
 
@@ -413,8 +441,14 @@ class DJConsoleWidget(QWidget):
             (self.btn_stop, "bar.stop_tooltip"),
             (self.btn_next, "bar.next_tooltip"),
             (self.btn_speak, "bar.speak_tooltip"),
+            (self.btn_save_playlist, "dj.btn_save_playlist_tooltip"),
+            (self.btn_queue_menu, "queue.tooltip"),
+            (self.btn_sleep_timer, "sleep.tooltip"),
         ):
             w.setToolTip(tr(key))
+
+        self.set_queue_items(self._queue_items)
+        self.set_sleep_timer_state(self._sleep_state)
 
         self.mood_entry.setPlaceholderText(tr("dj.mood_placeholder"))
         self.pl_model.retranslate_ui()
@@ -476,6 +510,61 @@ class DJConsoleWidget(QWidget):
         if txt:
             self.mood_entry.clearFocus()
             self.mood_submitted.emit(txt)
+
+    def set_save_playlist_busy(self, busy: bool) -> None:
+        self._save_playlist_busy = bool(busy)
+        self.btn_save_playlist.setEnabled(not self._save_playlist_busy)
+
+    def set_queue_items(self, items: list[object]) -> None:
+        self._queue_items = list(items)
+        count = len(self._queue_items)
+        self.btn_queue_menu.setText(tr("queue.badge", count=count))
+        self.btn_queue_menu.setVisible(count > 0)
+        set_widget_active(self.btn_queue_menu, count > 0)
+
+    def _rebuild_queue_menu(self) -> None:
+        self.queue_menu.clear()
+        if not self._queue_items:
+            empty_act = self.queue_menu.addAction(tr("queue.empty"))
+            empty_act.setEnabled(False)
+            return
+        for idx, track in enumerate(self._queue_items[:12]):
+            title = str(getattr(track, "title", "?"))
+            artist = str(getattr(track, "artist", ""))
+            label = f"{artist} — {title}" if artist else title
+            act = self.queue_menu.addAction(tr("queue.remove_item", title=_clip(label, 38)))
+            act.triggered.connect(lambda _=False, i=idx: self.queue_remove_requested.emit(i))
+        self.queue_menu.addSeparator()
+        act_clear = self.queue_menu.addAction(tr("queue.clear"))
+        act_clear.triggered.connect(self.queue_clear_requested.emit)
+
+    def set_sleep_timer_state(self, state: dict[str, object]) -> None:
+        self._sleep_state = dict(state or {"mode": "off", "active": False})
+        mode = str(self._sleep_state.get("mode", "off"))
+        active = bool(self._sleep_state.get("active", mode != "off"))
+        if not active or mode == "off":
+            self.btn_sleep_timer.setText(tr("sleep.label_off"))
+        elif mode == "end_of_block":
+            self.btn_sleep_timer.setText(tr("sleep.badge_eob"))
+        else:
+            rem = self._sleep_state.get("remaining_seconds")
+            mins = max(1, int(round(float(rem) / 60.0))) if isinstance(rem, (int, float)) else int(mode.rstrip("m") or 0)
+            self.btn_sleep_timer.setText(tr("sleep.badge_min", mins=mins))
+        set_widget_active(self.btn_sleep_timer, active)
+
+    def _rebuild_sleep_timer_menu(self) -> None:
+        self.sleep_timer_menu.clear()
+        current_mode = str(self._sleep_state.get("mode", "off"))
+        for mode, key in (
+            ("off", "sleep.off"),
+            ("15m", "sleep.15m"),
+            ("30m", "sleep.30m"),
+            ("60m", "sleep.60m"),
+            ("end_of_block", "sleep.end_of_block"),
+        ):
+            mark = "✓ " if mode == current_mode else "   "
+            act = self.sleep_timer_menu.addAction(f"{mark}{tr(key)}")
+            act.triggered.connect(lambda _=False, m=mode: self.sleep_timer_selected.emit(m))
 
     def _on_pl_double_clicked(self, index: QModelIndex) -> None:
         if index.isValid() and not self.pl_model.is_placeholder():

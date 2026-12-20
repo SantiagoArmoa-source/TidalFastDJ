@@ -877,6 +877,56 @@ class TidalEngine:
         self._set_nav_cached(cache_key, items)
         return items
 
+    def add_favorite_track(self, track_id: int | str) -> bool:
+        """Agrega una pista a los favoritos del usuario en TIDAL."""
+        self._ensure_authenticated()
+        tid = str(track_id).strip()
+        if not tid:
+            raise TidalEngineError("track_id inválido para agregar a favoritos.")
+        try:
+            return bool(self.session.user.favorites.add_track(tid))
+        except Exception as exc:
+            raise TidalEngineError(f"No se pudo guardar el tema en favoritos de TIDAL: {exc}") from exc
+
+    def create_playlist_from_tracks(
+        self,
+        title: str,
+        description: str,
+        track_ids: Iterable[int | str],
+    ) -> PlaylistSummary:
+        """Crea una playlist real en TIDAL y agrega los track IDs dados."""
+        self._ensure_authenticated()
+        clean_title = (title or "").strip()[:120] or "TidalFast DJ Block"
+        clean_desc = (description or "").strip()[:300]
+        ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in track_ids:
+            tid = str(raw_id).strip()
+            if tid and tid not in seen:
+                seen.add(tid)
+                ids.append(tid)
+        if not ids:
+            raise TidalEngineError("No hay pistas válidas para guardar en la playlist.")
+        try:
+            playlist = self.session.user.create_playlist(clean_title, clean_desc)
+            playlist.add(ids)
+            with self._nav_cache_lock:
+                for key in list(self._nav_cache):
+                    if key.startswith("user_playlists:"):
+                        self._nav_cache.pop(key, None)
+            summary = self._extract_playlist(playlist)
+            if summary.num_tracks <= 0:
+                return PlaylistSummary(
+                    playlist_id=summary.playlist_id,
+                    title=summary.title or clean_title,
+                    creator=summary.creator,
+                    num_tracks=len(ids),
+                    cover_url=summary.cover_url,
+                )
+            return summary
+        except Exception as exc:
+            raise TidalEngineError(f"No se pudo crear la playlist en TIDAL: {exc}") from exc
+
     def get_playlist_tracks(self, playlist_id: str, limit: int = 50) -> list[TrackMetadata]:
         """Obtiene las pistas de una playlist por su UUID."""
         self._ensure_authenticated()

@@ -137,6 +137,9 @@ _BRIDGE_CONNECTIONS: tuple[tuple[str, str], ...] = (
     ("sig_active_voice", "_on_active_voice"),
     ("sig_active_quality", "_on_active_quality"),
     ("sig_ai_model", "_on_ai_model"),
+    ("sig_queue_state", "_on_queue_state"),
+    ("sig_sleep_timer_state", "_on_sleep_timer_state"),
+    ("sig_save_playlist_busy", "_on_save_playlist_busy"),
     ("sig_restore_from_tray", "_do_restore_from_tray"),
     ("sig_request_close", "close"),
 )
@@ -225,6 +228,9 @@ class UIBridge(QObject):
     sig_active_voice = Signal(str)
     sig_active_quality = Signal(str)
     sig_ai_model = Signal(str)
+    sig_queue_state = Signal(object)
+    sig_sleep_timer_state = Signal(object)
+    sig_save_playlist_busy = Signal(bool)
     sig_restore_from_tray = Signal()
     sig_request_close = Signal()
 
@@ -380,6 +386,9 @@ class TidalFastQtWindow(QMainWindow):
     set_active_voice_label = _make_bridge_emitter("sig_active_voice")
     set_active_quality_label = _make_bridge_emitter("sig_active_quality")
     set_ai_model_label = _make_bridge_emitter("sig_ai_model", lambda lbl: (str(lbl or ""),))
+    set_queue_state = _make_bridge_emitter("sig_queue_state", lambda items: (list(items),))
+    set_sleep_timer_state = _make_bridge_emitter("sig_sleep_timer_state", lambda st: (dict(st),))
+    set_save_playlist_busy = _make_bridge_emitter("sig_save_playlist_busy", lambda b: (bool(b),))
     restore_from_tray = _make_bridge_emitter("sig_restore_from_tray")
 
     def set_track_info(self, artist: str, title: str, quality_label: str, vibe_tag: str = "") -> None:
@@ -770,6 +779,10 @@ class TidalFastQtWindow(QMainWindow):
         dc.zoom_cycled.connect(self._cycle_mini_scale)
         dc.mood_submitted.connect(self.cb.on_mood_submit)
         dc.playlist_jumped.connect(self.cb.on_playlist_jump)
+        dc.save_playlist_requested.connect(self._on_save_playlist_clicked)
+        dc.queue_remove_requested.connect(self._on_queue_remove_clicked)
+        dc.queue_clear_requested.connect(self._on_queue_clear_clicked)
+        dc.sleep_timer_selected.connect(self._on_sleep_timer_selected)
 
         for btn, slot in (
             (dc.btn_prev, self.cb.on_prev_track),
@@ -1435,6 +1448,33 @@ class TidalFastQtWindow(QMainWindow):
     def _on_ai_model(self, model_label: str) -> None:
         self.dj_console.set_ai_model_label(model_label)
         self.settings_view.refresh_stats()
+
+    def _on_queue_state(self, items: object) -> None:
+        if isinstance(items, list):
+            self.dj_console.set_queue_items(items)
+
+    def _on_sleep_timer_state(self, state: object) -> None:
+        if isinstance(state, dict):
+            self.dj_console.set_sleep_timer_state(state)
+
+    def _on_save_playlist_busy(self, busy: bool) -> None:
+        self.dj_console.set_save_playlist_busy(busy)
+
+    def _on_save_playlist_clicked(self) -> None:
+        if self.cb.on_save_block_playlist is not None:
+            self.cb.on_save_block_playlist()
+
+    def _on_queue_remove_clicked(self, index: int) -> None:
+        if self.cb.on_queue_remove is not None:
+            self.cb.on_queue_remove(int(index))
+
+    def _on_queue_clear_clicked(self) -> None:
+        if self.cb.on_queue_clear is not None:
+            self.cb.on_queue_clear()
+
+    def _on_sleep_timer_selected(self, mode: str) -> None:
+        if self.cb.on_sleep_timer_change is not None:
+            self.cb.on_sleep_timer_change(str(mode))
 
     # ------------------------------------------------------------------
     # Acciones de UI, Skins, Modos Full/Mini/Windowshade y CFG

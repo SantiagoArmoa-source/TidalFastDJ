@@ -1443,6 +1443,69 @@ class QtUIV2Tests(unittest.TestCase):
         finally:
             win.close()
 
+    def test_phase1a_queue_sleep_timer_sync_likes_and_save_playlist_ui(self) -> None:
+        from ui_qt.main_window import TidalFastQtWindow
+
+        fired: list[object] = []
+        cb = _make_noop_callbacks()
+        cb.on_save_block_playlist = lambda: fired.append("save_pl")
+        cb.on_queue_remove = lambda i: fired.append(("rm", i))
+        cb.on_queue_clear = lambda: fired.append("clear")
+        cb.on_sleep_timer_change = lambda m: fired.append(("sleep", m))
+        cb.on_sync_likes_change = lambda b: fired.append(("sync", b))
+        cb.on_get_settings_snapshot = lambda: {"sync_likes_to_tidal": True}
+
+        win = TidalFastQtWindow(skin_manager=SkinManager(), callbacks=cb, enable_tray=False)
+        try:
+            win.show()
+            win._on_nav_click("ai_dj")
+            dc = win.dj_console
+            sv = win.settings_view
+
+            # Snapshot con _blocked_signals no dispara callback espurio
+            sv.refresh_from_snapshot()
+            self.assertTrue(sv.chk_sync_likes_tidal.isChecked())
+            self.assertEqual(fired, [])
+
+            # Toggle manual sí dispara callback
+            sv.chk_sync_likes_tidal.setChecked(False)
+            self.assertEqual(fired, [("sync", False)])
+
+            # Cola manual: badge oculto si vacía, visible con conteo y menú interactivo si tiene items
+            self.assertFalse(dc.btn_queue_menu.isVisible())
+            t1 = TrackMetadata(1, "Q One", "Art", "Alb", 120, None)
+            win._on_queue_state([t1])
+            self.assertTrue(dc.btn_queue_menu.isVisible())
+            self.assertIn("1", dc.btn_queue_menu.text())
+            dc._rebuild_queue_menu()
+            self.assertGreaterEqual(len(dc.queue_menu.actions()), 2)
+
+            # Sleep timer: menú de presets y badge
+            win._on_sleep_timer_state({"mode": "end_of_block", "active": True, "remaining_seconds": None})
+            dc._rebuild_sleep_timer_menu()
+            self.assertEqual(len(dc.sleep_timer_menu.actions()), 5)
+            self.assertEqual(dc.btn_sleep_timer.text(), i18n.tr("sleep.badge_eob"))
+
+            # Guardar playlist + busy guard
+            dc.btn_save_playlist.click()
+            self.assertIn("save_pl", fired)
+            win._on_save_playlist_busy(True)
+            self.assertFalse(dc.btn_save_playlist.isEnabled())
+            win._on_save_playlist_busy(False)
+            self.assertTrue(dc.btn_save_playlist.isEnabled())
+
+            # Retraducción ES <-> EN
+            win.set_language("en", notify=False)
+            self._app.processEvents()
+            self.assertEqual(dc.btn_save_playlist.text(), i18n.tr("dj.btn_save_playlist"))
+            self.assertEqual(sv.chk_sync_likes_tidal.text(), i18n.tr("settings.sync_likes_tidal"))
+            win.set_language("es", notify=False)
+            self._app.processEvents()
+            self.assertEqual(dc.btn_save_playlist.text(), i18n.tr("dj.btn_save_playlist"))
+            self.assertEqual(sv.chk_sync_likes_tidal.text(), i18n.tr("settings.sync_likes_tidal"))
+        finally:
+            win.close()
+
 
 def i18n_qt_horiz():
     from PySide6.QtCore import Qt

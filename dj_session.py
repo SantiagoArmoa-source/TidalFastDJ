@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,7 +28,7 @@ from typing import Any, Callable, Optional
 from audio_engine import AudioEngine
 from dj_brain import DJBrain
 from dj_memory import DJMemory, primary_artist_name
-from tidal_engine import StreamInfo, TidalEngine, TrackMetadata
+from tidal_engine import PlaylistSummary, StreamInfo, TidalEngine, TidalEngineError, TrackMetadata
 from track_preloader import InMemoryStreamBridge, NextTrackPreloader
 from voice_engine import VoiceEngine
 
@@ -39,6 +40,14 @@ EARLY_SKIP_SECONDS: float = 26.0
 REJECTED_VIBE_WINDOW_SECONDS: float = 75.0
 PROFILE_REFRESH_EVERY_SETS: int = 5
 PROFILE_REFRESH_MIN_TTL_SECONDS: float = 1800.0
+
+SLEEP_TIMER_PRESETS_SECONDS: dict[str, Optional[float]] = {
+    "off": None,
+    "15m": 15 * 60.0,
+    "30m": 30 * 60.0,
+    "60m": 60 * 60.0,
+    "end_of_block": None,
+}
 
 
 @dataclass(slots=True)
@@ -69,12 +78,15 @@ class DJSession:
         *,
         tracks_per_block: int = 5,
         auto_dj: bool = True,
+        sync_likes_to_tidal: bool = False,
         on_state_change: Optional[Callable[[str, str], None]] = None,
         on_block_change: Optional[Callable[[CuratedBlock, int], None]] = None,
         on_track_change: Optional[Callable[[StreamInfo, int, int], None]] = None,
         on_stats_change: Optional[Callable[[dict[str, Any]], None]] = None,
         on_script_change: Optional[Callable[[str], None]] = None,
         on_auto_dj_change: Optional[Callable[[bool], None]] = None,
+        on_queue_change: Optional[Callable[[list[TrackMetadata]], None]] = None,
+        on_sleep_timer_change: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         self.tidal = tidal
         self.audio = audio
@@ -88,6 +100,8 @@ class DJSession:
         self.on_stats_change = on_stats_change
         self.on_script_change = on_script_change
         self.on_auto_dj_change = on_auto_dj_change
+        self.on_queue_change = on_queue_change
+        self.on_sleep_timer_change = on_sleep_timer_change
 
         self._lock = threading.RLock()
         self._transition_lock = threading.Lock()
@@ -121,6 +135,17 @@ class DJSession:
         self._prefetched_block: Optional[CuratedBlock] = None
         self._prefetch_retry_after: float = 0.0
         self._auto_advance_triggered_gen: int = -1
+        self._manual_queue: deque[TrackMetadata] = deque()
+        self._sync_likes_to_tidal: bool = bool(sync_likes_to_tidal)
+
+        # Temporizador de apagado con fade-out suave
+        self._sleep_mode: str = "off"
+        self._sleep_deadline_mono: Optional[float] = None
+        self._sleep_fade_seconds: float = 4.0
+        self._sleep_timer: Optional[threading.Timer] = None
+        self._sleep_timer_gen: int = 0
+        self._sleep_cancel_event = threading.Event()
+        self._sleep_fading: bool = False
 
         self._monitor_thread: Optional[threading.Thread] = None
         self._running: bool = False
@@ -321,6 +346,7 @@ class DJSession:
         self._monitor_thread.start()
 
     def shutdown(self, *, transition_timeout: float = 1.5) -> None:
+        self.cancel_sleep_timer()
         with self._lock:
             self._running = False
             self._stop_event.set()
@@ -428,6 +454,7 @@ class DJSession:
 
     def resume_playback(self) -> None:
         """Reanuda la reproducción sincronizando el estado de la sesión."""
+        self._cancel_active_sleep_fade()
         st = self.audio.get_status()
         if st["idle"]:
             with self._lock:
@@ -452,6 +479,7 @@ class DJSession:
     def play_pause(self) -> None:
         st = self.audio.get_status()
         if st["idle"]:
+            self._cancel_active_sleep_fade()
             with self._lock:
                 block = self._current_block
                 idx = self._current_index
@@ -468,15 +496,19 @@ class DJSession:
         if paused:
             self._set_state("paused", "En pausa")
         else:
+            self._cancel_active_sleep_fade()
             with self._lock:
                 block = self._current_block
             tag = block.vibe_tag if block else "PLAYING"
             self._set_state("playing", f"Sonando · {tag}")
 
     def next_track(self, *, is_dislike: bool = False) -> None:
-        """Avanza al siguiente tema del bloque o al siguiente bloque si era el último."""
+        """Avanza priorizando la cola manual antes del bloque activo o el siguiente bloque IA."""
         self.voice.stop_speaking()
         self._evaluate_manual_skip(is_dislike=is_dislike)
+
+        if self._drain_manual_queue_if_any():
+            return
 
         with self._lock:
             block = self._current_block
@@ -489,6 +521,8 @@ class DJSession:
 
         if idx + 1 < len(block.tracks):
             self._play_index_in_current_block(idx + 1)
+        elif self._trigger_end_of_block_sleep_if_armed():
+            return
         elif not self.auto_dj:
             # En Modo Reproductor Puro (sin DJ), vuelve al primer tema de la playlist cargada
             if block.tracks:
@@ -520,13 +554,258 @@ class DJSession:
         self._play_index_in_current_block(index)
 
     # ------------------------------------------------------------------
-    # Feedback explícito (♥ +XP y ✖ NOPE) e intervención en vivo
+    # Cola manual prioritaria (Play Next / Add to Queue)
     # ------------------------------------------------------------------
+
+    def enqueue_next(self, track: TrackMetadata) -> list[TrackMetadata]:
+        """Inserta una pista al inicio de la cola manual prioritaria."""
+        with self._lock:
+            self._manual_queue.appendleft(track)
+            snapshot = list(self._manual_queue)
+        self._schedule_next_track_preload()
+        self._emit_queue_change(snapshot)
+        return snapshot
+
+    def enqueue_end(self, track: TrackMetadata) -> list[TrackMetadata]:
+        """Agrega una pista al final de la cola manual prioritaria."""
+        with self._lock:
+            self._manual_queue.append(track)
+            snapshot = list(self._manual_queue)
+        self._schedule_next_track_preload()
+        self._emit_queue_change(snapshot)
+        return snapshot
+
+    def get_manual_queue(self) -> list[TrackMetadata]:
+        """Devuelve una copia ordenada de la cola manual actual."""
+        with self._lock:
+            return list(self._manual_queue)
+
+    def remove_from_queue(self, index: int) -> Optional[TrackMetadata]:
+        """Elimina y devuelve la pista en `index` de la cola manual."""
+        removed: Optional[TrackMetadata] = None
+        with self._lock:
+            if 0 <= index < len(self._manual_queue):
+                items = list(self._manual_queue)
+                removed = items.pop(index)
+                self._manual_queue = deque(items)
+            snapshot = list(self._manual_queue)
+        if removed is not None:
+            self._schedule_next_track_preload()
+            self._emit_queue_change(snapshot)
+        return removed
+
+    def clear_manual_queue(self) -> int:
+        """Vacía la cola manual y devuelve la cantidad de pistas eliminadas."""
+        with self._lock:
+            count = len(self._manual_queue)
+            self._manual_queue.clear()
+        if count:
+            self._schedule_next_track_preload()
+            self._emit_queue_change([])
+        return count
+
+    def _drain_manual_queue_if_any(self) -> bool:
+        """Reproduce la siguiente pista en cola manual sin mutar el bloque activo."""
+        while True:
+            with self._lock:
+                if not self._manual_queue:
+                    return False
+                queued_track = self._manual_queue.popleft()
+                snapshot = list(self._manual_queue)
+                block = self._current_block
+                idx = self._current_index
+                expected_gen = self._block_generation
+                self._play_request_seq += 1
+                req_seq = self._play_request_seq
+
+            self._emit_queue_change(snapshot)
+            self._set_state("thinking", f"Cola · Cargando {queued_track.artist} — {queued_track.title}...")
+            try:
+                stream_info = self._resolve_and_play_track(queued_track.track_id)
+            except Exception as exc:
+                logger.warning("Saltando pista en cola no reproducible '%s': %s", queued_track.title, exc)
+                continue
+
+            with self._lock:
+                if (
+                    self._stop_event.is_set()
+                    or self._play_request_seq != req_seq
+                    or self._block_generation != expected_gen
+                ):
+                    return True
+                self._current_stream = stream_info
+                self._track_completed_credited = False
+                block = self._current_block
+                idx = self._current_index
+
+            self.memory.record_track_played(queued_track.track_id, queued_track.title, queued_track.artist)
+            if self.on_track_change is not None:
+                try:
+                    total = len(block.tracks) if block is not None else 1
+                    display_idx = max(0, idx)
+                    self.on_track_change(stream_info, display_idx, total)
+                except Exception as exc:
+                    logger.debug("Error en on_track_change (cola): %s", exc)
+            self._set_state("playing", f"En cola · {queued_track.artist} — {queued_track.title}")
+            self._schedule_next_track_preload()
+            return True
+
+    # ------------------------------------------------------------------
+    # Temporizador de apagado (Sleep Timer) con fade-out suave
+    # ------------------------------------------------------------------
+
+    def get_sleep_timer_state(self) -> dict[str, Any]:
+        with self._lock:
+            mode = self._sleep_mode
+            deadline = self._sleep_deadline_mono
+            fading = self._sleep_fading
+        remaining: Optional[float] = None
+        if deadline is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+        return {
+            "mode": mode,
+            "active": mode != "off",
+            "fading": fading,
+            "remaining_seconds": remaining,
+        }
+
+    def set_sleep_timer(
+        self,
+        mode: str,
+        *,
+        duration_seconds: Optional[float] = None,
+        fade_seconds: float = 4.0,
+    ) -> None:
+        """Activa o desactiva el sleep timer (`off`, `15m`, `30m`, `60m`, `end_of_block`)."""
+        norm = (mode or "off").strip().lower()
+        if norm not in SLEEP_TIMER_PRESETS_SECONDS:
+            raise ValueError(f"Preset de sleep timer inválido: {mode!r}")
+        if norm == "off":
+            self.cancel_sleep_timer()
+            return
+
+        fade_val = max(0.0, float(fade_seconds))
+        target_dur = duration_seconds if duration_seconds is not None else SLEEP_TIMER_PRESETS_SECONDS[norm]
+
+        with self._lock:
+            if self._sleep_timer is not None:
+                self._sleep_timer.cancel()
+                self._sleep_timer = None
+            self._sleep_cancel_event.set()
+            self._sleep_timer_gen += 1
+            gen = self._sleep_timer_gen
+            cancel_ev = threading.Event()
+            self._sleep_cancel_event = cancel_ev
+            self._sleep_mode = norm
+            self._sleep_fade_seconds = fade_val
+            self._sleep_fading = False
+            if target_dur is not None:
+                wait_sec = max(0.0, float(target_dur))
+                self._sleep_deadline_mono = time.monotonic() + wait_sec
+                timer = threading.Timer(
+                    wait_sec,
+                    self._execute_sleep_timer_expiration,
+                    args=(gen, cancel_ev, fade_val),
+                )
+                timer.daemon = True
+                self._sleep_timer = timer
+            else:
+                self._sleep_deadline_mono = None
+                timer = None
+
+        self._emit_sleep_timer_state()
+        if timer is not None:
+            timer.start()
+
+    def cancel_sleep_timer(self) -> None:
+        """Cancela cualquier timer pendiente o fade-out en curso."""
+        with self._lock:
+            timer = self._sleep_timer
+            self._sleep_timer = None
+            self._sleep_cancel_event.set()
+            self._sleep_timer_gen += 1
+            self._sleep_mode = "off"
+            self._sleep_deadline_mono = None
+            self._sleep_fading = False
+        if timer is not None:
+            timer.cancel()
+        self._emit_sleep_timer_state()
+
+    def _cancel_active_sleep_fade(self) -> None:
+        """Aborta únicamente si hay un fade-out de sleep timer activo (al reanudar manualmente)."""
+        with self._lock:
+            if not self._sleep_fading:
+                return
+            self._sleep_cancel_event.set()
+            self._sleep_timer_gen += 1
+            self._sleep_timer = None
+            self._sleep_mode = "off"
+            self._sleep_deadline_mono = None
+            self._sleep_fading = False
+        self._emit_sleep_timer_state()
+
+    def _trigger_end_of_block_sleep_if_armed(self) -> bool:
+        with self._lock:
+            if self._sleep_mode != "end_of_block":
+                return False
+            gen = self._sleep_timer_gen
+            cancel_ev = self._sleep_cancel_event
+            fade_sec = self._sleep_fade_seconds
+        self._execute_sleep_timer_expiration(gen, cancel_ev, fade_sec)
+        return True
+
+    def _execute_sleep_timer_expiration(
+        self,
+        expected_gen: int,
+        cancel_ev: threading.Event,
+        fade_seconds: float,
+    ) -> None:
+        with self._lock:
+            if (
+                expected_gen != self._sleep_timer_gen
+                or self._stop_event.is_set()
+                or cancel_ev.is_set()
+            ):
+                return
+            self._sleep_fading = True
+            self._sleep_timer = None
+        self._emit_sleep_timer_state()
+
+        # Safeguard 1: detener cualquier locución del DJ antes de iniciar el fade-out
+        self.voice.stop_speaking()
+        did_pause = self.audio.fade_out_and_pause(
+            fade_seconds,
+            cancel_check=lambda: self._stop_event.is_set() or cancel_ev.is_set(),
+        )
+
+        with self._lock:
+            if expected_gen == self._sleep_timer_gen:
+                self._sleep_fading = False
+                self._sleep_mode = "off"
+                self._sleep_deadline_mono = None
+                self._sleep_timer = None
+        self._emit_sleep_timer_state()
+        if did_pause and not self._stop_event.is_set() and not cancel_ev.is_set():
+            self._set_state("paused", "Temporizador finalizado · En pausa")
+
+    # ------------------------------------------------------------------
+    # Feedback explícito (♥ +XP y ✖ NOPE), sync TIDAL e intervención
+    # ------------------------------------------------------------------
+
+    def set_sync_likes_to_tidal(self, enabled: bool) -> None:
+        with self._lock:
+            self._sync_likes_to_tidal = bool(enabled)
+
+    @property
+    def sync_likes_to_tidal(self) -> bool:
+        with self._lock:
+            return self._sync_likes_to_tidal
 
     def like_current_track(self) -> None:
         with self._lock:
             stream = self._current_stream
             block = self._current_block
+            should_sync = self._sync_likes_to_tidal
         if stream is None:
             return
         meta = stream.metadata
@@ -539,6 +818,44 @@ class DJSession:
         )
         self._emit_stats()
         self._set_state(self._state, f"♥ +30 XP · {meta.artist} — {meta.title}")
+
+        if should_sync:
+            track_id = meta.track_id
+            artist = meta.artist
+            title = meta.title
+
+            def _sync_worker() -> None:
+                try:
+                    self.tidal.add_favorite_track(track_id)
+                except TidalEngineError as exc:
+                    logger.warning("No se pudo sincronizar ♥ en TIDAL (%s): %s", track_id, exc)
+                    self._set_state(
+                        self._state,
+                        f"♥ +30 XP · {artist} — {title} (sync TIDAL falló)",
+                    )
+                except Exception as exc:
+                    logger.warning("Error inesperado sincronizando ♥ en TIDAL (%s): %s", track_id, exc)
+                    self._set_state(
+                        self._state,
+                        f"♥ +30 XP · {artist} — {title} (sync TIDAL falló)",
+                    )
+
+            threading.Thread(
+                target=_sync_worker,
+                name=f"TidalFast-SyncLike-{track_id}",
+                daemon=True,
+            ).start()
+
+    def save_current_block_as_playlist(self) -> PlaylistSummary:
+        """Crea una playlist real en TIDAL con las pistas del bloque activo."""
+        with self._lock:
+            block = self._current_block
+        if block is None or not block.tracks:
+            raise TidalEngineError("No hay ningún bloque activo para guardar como playlist.")
+        title = (block.vibe_title or "TidalFast DJ Block").strip()
+        desc = f"TidalFast AI DJ · {block.vibe_tag}".strip()
+        track_ids = [t.track_id for t in block.tracks]
+        return self.tidal.create_playlist_from_tracks(title, desc, track_ids)
 
     def dislike_current_track(self) -> None:
         with self._lock:
@@ -689,6 +1006,8 @@ class DJSession:
 
     def _peek_next_track_unlocked(self) -> Optional[TrackMetadata]:
         """Identifica la próxima pista a reproducir sin mutar la cola."""
+        if self._manual_queue:
+            return self._manual_queue[0]
         block = self._current_block
         idx = self._current_index
         if block is None or not block.tracks:
@@ -1192,8 +1511,10 @@ class DJSession:
         threading.Thread(target=_worker, name=f"TidalFast-Prefetch-{expected_gen}", daemon=True).start()
 
     def _on_audio_eof(self) -> None:
-        """Maneja el fin natural (EOF) de cada pista dentro del bloque o al terminar el último tema."""
+        """Maneja el fin natural (EOF) priorizando cola manual y sleep timer de fin de bloque."""
         if self._stop_event.is_set():
+            return
+        if self._drain_manual_queue_if_any():
             return
         with self._lock:
             block = self._current_block
@@ -1206,6 +1527,8 @@ class DJSession:
 
         if idx + 1 < len(block.tracks):
             self._play_index_in_current_block(idx + 1)
+        elif self._trigger_end_of_block_sleep_if_armed():
+            return
         elif not self.auto_dj or self.brain is None:
             self._set_state("idle", "Fin de la lista · Elige otra en 🔍 EXP o activa AUTO DJ")
         elif not already_triggered:
@@ -1262,3 +1585,17 @@ class DJSession:
                 self.on_script_change(script)
             except Exception as exc:
                 logger.debug("Error en on_script_change: %s", exc)
+
+    def _emit_queue_change(self, items: list[TrackMetadata]) -> None:
+        if self.on_queue_change is not None:
+            try:
+                self.on_queue_change(list(items))
+            except Exception as exc:
+                logger.debug("Error en on_queue_change: %s", exc)
+
+    def _emit_sleep_timer_state(self) -> None:
+        if self.on_sleep_timer_change is not None:
+            try:
+                self.on_sleep_timer_change(self.get_sleep_timer_state())
+            except Exception as exc:
+                logger.debug("Error en on_sleep_timer_change: %s", exc)

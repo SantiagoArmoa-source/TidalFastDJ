@@ -34,6 +34,11 @@ def build_account_section(view: "SettingsViewWidget", *, initial_gemini_model: s
         tr("settings.tidal_logout"), obj_name="DangerButton", slot=view._on_tidal_logout
     )
     t_lay.addLayout(btn_row(view.btn_tidal_reconnect, view.btn_tidal_logout))
+
+    view.chk_sync_likes_tidal = QCheckBox(tr("settings.sync_likes_tidal"))
+    view.chk_sync_likes_tidal.setChecked(False)
+    view.chk_sync_likes_tidal.toggled.connect(view._on_sync_likes_toggled)
+    t_lay.addWidget(view.chk_sync_likes_tidal)
     lay.addWidget(view.gb_tidal)
 
     view.gb_creds = QGroupBox(tr("settings.creds_group"))

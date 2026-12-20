@@ -806,6 +806,42 @@ class PersonalizedHomeTests(unittest.TestCase):
             self.assertIn(501, sp_seeds["recent_track_ids"])
             self.assertFalse(json_path.exists())
 
+    def test_add_favorite_track_and_create_playlist_from_tracks_mocked(self) -> None:
+        import tempfile
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="tf_tidal_sync_") as tmp:
+            tmp_dir = Path(tmp)
+            fake_pl = SimpleNamespace(
+                id="pl-42",
+                name="My Block",
+                creator=SimpleNamespace(name="Tester"),
+                num_tracks=0,
+                image=lambda _sz: None,
+                add=MagicMock(return_value=[11, 22]),
+            )
+            fake_fav = SimpleNamespace(add_track=MagicMock(return_value=True))
+            fake_user = SimpleNamespace(
+                favorites=fake_fav,
+                create_playlist=MagicMock(return_value=fake_pl),
+            )
+            eng = TidalEngine(session_file=tmp_dir / "session.json", memory_file=tmp_dir / "dj_memory.db")
+            eng._authenticated = True
+            eng._persisted_tokens = ("tok", "ref")
+            eng._ensure_authenticated = MagicMock()  # type: ignore[method-assign]
+            eng.session = SimpleNamespace(user=fake_user)
+            eng._set_nav_cached("user_playlists:35", ["cached"])
+
+            self.assertTrue(eng.add_favorite_track(12345))
+            fake_fav.add_track.assert_called_once_with("12345")
+
+            summary = eng.create_playlist_from_tracks("My Block", "Desc", [11, 22, 11])
+            fake_user.create_playlist.assert_called_once_with("My Block", "Desc")
+            fake_pl.add.assert_called_once_with(["11", "22"])
+            self.assertEqual(summary.playlist_id, "pl-42")
+            self.assertEqual(summary.num_tracks, 2)
+            self.assertIsNone(eng._get_nav_cached("user_playlists:35"))
+
 
 if __name__ == "__main__":
     unittest.main()
