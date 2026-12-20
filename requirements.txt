@@ -3,7 +3,7 @@ tidalapi>=0.9.0
 python-mpv>=1.0.8
 
 # IA y Síntesis de Voz (Edge TTS sin API key)
-google-genai>=3.10.0
+google-genai>=3.11.1
 pydantic>=2.14.4
 edge-tts>=7.4.2
 
