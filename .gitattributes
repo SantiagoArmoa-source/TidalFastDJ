@@ -1,0 +1,10 @@
+# Generated lockfiles (collapse in PR diffs and exclude from Linguist stats)
+tidalfast_dsp/Cargo.lock linguist-generated=true
+
+# Helper scripts (exclude from GitHub's Languages bar)
+*.cmd linguist-vendored
+*.bat linguist-vendored
+*.ps1 linguist-vendored
+
+# Native Windows helper DLL source (exclude from GitHub's Languages bar)
+native/tidalfast_win/** linguist-vendored
