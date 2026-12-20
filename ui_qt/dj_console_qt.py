@@ -68,6 +68,7 @@ class DJConsoleWidget(QWidget):
     queue_remove_requested = Signal(int)
     queue_clear_requested = Signal()
     sleep_timer_selected = Signal(str)
+    lyrics_toggled = Signal(bool)
 
     def __init__(
         self,
@@ -312,6 +313,13 @@ class DJConsoleWidget(QWidget):
         self.btn_sleep_timer, self.sleep_timer_menu = _popup_tool_btn(tr("sleep.label_off"))
         self.btn_sleep_timer.setToolTip(tr("sleep.tooltip"))
         self.sleep_timer_menu.aboutToShow.connect(self._rebuild_sleep_timer_menu)
+        self.btn_lyrics = make_button(
+            tr("lyrics.toggle_btn"),
+            tooltip=tr("lyrics.toggle_tooltip"),
+        )
+        self.btn_lyrics.setCheckable(True)
+        self.btn_lyrics.setChecked(False)
+        self.btn_lyrics.toggled.connect(self.lyrics_toggled.emit)
         self.pl_counter_lbl = make_lcd_label(tr("dj.affinities_counter", pos="00:00", dur="00:00", count=0))
         for b in (
             self.btn_pl_xp,
@@ -321,6 +329,7 @@ class DJConsoleWidget(QWidget):
             self.btn_save_playlist,
             self.btn_queue_menu,
             self.btn_sleep_timer,
+            self.btn_lyrics,
         ):
             pl_footer.addWidget(b)
         pl_footer.addStretch(1)
@@ -426,6 +435,7 @@ class DJConsoleWidget(QWidget):
             (self.btn_pl_vibe, "dj.btn_pl_vibe"),
             (self.btn_pl_stop, "dj.btn_pl_stop"),
             (self.btn_save_playlist, "dj.btn_save_playlist"),
+            (self.btn_lyrics, "lyrics.toggle_btn"),
         ):
             w.setText(tr(key))
 
@@ -444,6 +454,7 @@ class DJConsoleWidget(QWidget):
             (self.btn_save_playlist, "dj.btn_save_playlist_tooltip"),
             (self.btn_queue_menu, "queue.tooltip"),
             (self.btn_sleep_timer, "sleep.tooltip"),
+            (self.btn_lyrics, "lyrics.toggle_tooltip"),
         ):
             w.setToolTip(tr(key))
 

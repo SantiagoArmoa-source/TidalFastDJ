@@ -303,6 +303,16 @@ def build_pyinstaller_command(ico_path: Path, version_file: Path) -> list[str]:
         "--hidden-import",
         "ui_qt.settings_view_qt",
         "--hidden-import",
+        "ui_qt.settings_tabs.integrations_tab",
+        "--hidden-import",
+        "ui_qt.lyrics_panel_qt",
+        "--hidden-import",
+        "windows_media",
+        "--hidden-import",
+        "lyrics_service",
+        "--hidden-import",
+        "integrations",
+        "--hidden-import",
         "cache_manager",
         "--hidden-import",
         "ui_qt.theme_qss",
@@ -411,6 +421,15 @@ def _copy_runtime_resources(
         print(f"Incluida: {libs_dst / 'libmpv-2.dll'}")
     else:
         print(f"AVISO: No se encontró libmpv-2.dll; colócala manualmente en {libs_dst}/")
+
+    smtc_src = BASE_DIR / "libs" / "tidalfast_win.dll"
+    if not smtc_src.is_file():
+        smtc_src = BASE_DIR / "tidalfast_win.dll"
+    if smtc_src.is_file():
+        shutil.copy2(smtc_src, libs_dst / "tidalfast_win.dll")
+        print(f"Incluida: {libs_dst / 'tidalfast_win.dll'}")
+    else:
+        print("INFO: tidalfast_win.dll no encontrada (opcional; SMTC usará fallback no-op).")
 
     if preserved_dir is not None:
         env_example_src = BASE_DIR / ".env.example"

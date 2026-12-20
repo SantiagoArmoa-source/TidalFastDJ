@@ -1828,6 +1828,117 @@ class QtUIV2Tests(unittest.TestCase):
             i18n.set_language("es")
             win.close()
 
+    def test_phase3_integrations_tab_blocked_signals_lyrics_panel_and_i18n(self) -> None:
+        from lyrics_service import LyricLine, LyricsResult
+        from ui_qt.main_window import TidalFastQtWindow
+        from ui_qt.settings_view_qt import SETTINGS_SECTIONS
+
+        es_keys = set(i18n.TRANSLATIONS["es"].keys())
+        en_keys = set(i18n.TRANSLATIONS["en"].keys())
+        self.assertEqual(es_keys, en_keys)
+
+        fired: list[object] = []
+        cb = _make_noop_callbacks()
+        cb.on_discord_rpc_toggle = lambda b: fired.append(("discord", b))
+        cb.on_scrobble_listenbrainz_toggle = lambda b: fired.append(("lb", b))
+        cb.on_scrobble_lastfm_toggle = lambda b: fired.append(("lfm", b))
+        cb.on_lyrics_panel_toggled = lambda b: fired.append(("lyrics", b))
+        cb.on_get_settings_snapshot = lambda: {
+            "discord_rpc_enabled": True,
+            "scrobble_listenbrainz_enabled": False,
+            "scrobble_lastfm_enabled": True,
+            "discord_client_id": "12345",
+            "listenbrainz_token": "",
+            "lastfm_api_key": "abc",
+            "lastfm_api_secret": "def",
+            "lastfm_session_key": "ghi",
+        }
+
+        win = TidalFastQtWindow(skin_manager=SkinManager(), callbacks=cb, enable_tray=False)
+        try:
+            win.show()
+            # Sidebar retains strictly 5 navigation buttons
+            self.assertEqual(len(win.nav_buttons), 5)
+            # Integrations tab is registered in SETTINGS_SECTIONS
+            self.assertIn("integrations", [sid for sid, _ in SETTINGS_SECTIONS])
+            sv = win.settings_view
+            sv.select_section("integrations", refresh=True)
+            self._app.processEvents()
+
+            # Synced via _blocked_signals without spurious callbacks
+            self.assertTrue(sv.chk_discord_rpc.isChecked())
+            self.assertFalse(sv.chk_scrobble_lb.isChecked())
+            self.assertTrue(sv.chk_scrobble_lfm.isChecked())
+            self.assertEqual(sv.txt_lb_token.echoMode(), QLineEdit.EchoMode.Password)
+            self.assertEqual(sv.txt_lfm_api_secret.echoMode(), QLineEdit.EchoMode.Password)
+            self.assertEqual(fired, [])
+
+            # User toggles emit callbacks
+            sv.chk_scrobble_lb.setChecked(True)
+            self.assertIn(("lb", True), fired)
+
+            # Lyrics panel starts hidden and responds to toggle + position highlighting
+            self.assertFalse(win.lyrics_panel.isVisible())
+            self.assertFalse(win.dj_console.btn_lyrics.isChecked())
+            win._on_nav_click("ai_dj")
+            win.dj_console.btn_lyrics.setChecked(True)
+            self._app.processEvents()
+            self.assertTrue(win.lyrics_panel.isVisible())
+            self.assertIn(("lyrics", True), fired)
+
+            res = LyricsResult(
+                status="found",
+                lines=(LyricLine(5.0, "Line 1"), LyricLine(12.0, "Line 2")),
+            )
+            win.lyrics_panel.apply_result(res)
+            self.assertEqual(win.lyrics_panel.update_position(2.0), -1)
+            self.assertEqual(win.lyrics_panel.update_position(6.0), 0)
+            self.assertEqual(win.lyrics_panel.update_position(15.0), 1)
+
+            # MINI <-> FULL keeps btn_lyrics, panel visibility, and controller callback in sync
+            fired.clear()
+            win._toggle_full_mini(notify=False)
+            self._app.processEvents()
+            self.assertEqual(win._mode, "mini")
+            self.assertFalse(win.lyrics_panel.isVisible())
+            self.assertIn(("lyrics", False), fired)
+
+            # Returning MINI -> FULL restores the checked panel & notifies controller
+            fired.clear()
+            win._toggle_full_mini(notify=False)
+            self._app.processEvents()
+            self.assertEqual(win._mode, "full")
+            self.assertTrue(win.dj_console.btn_lyrics.isChecked())
+            self.assertTrue(win.lyrics_panel.isVisible())
+            self.assertIn(("lyrics", True), fired)
+
+            # Toggling btn_lyrics from False -> True while in MINI resets checked state & stays hidden
+            win.dj_console.btn_lyrics.setChecked(False)
+            self._app.processEvents()
+            win._toggle_full_mini(notify=False)
+            self._app.processEvents()
+            fired.clear()
+            win.dj_console.btn_lyrics.setChecked(True)
+            self._app.processEvents()
+            self.assertFalse(win.dj_console.btn_lyrics.isChecked())
+            self.assertFalse(win.lyrics_panel.isVisible())
+            self.assertIn(("lyrics", False), fired)
+            win._toggle_full_mini(notify=False)
+            self._app.processEvents()
+
+            # Retranslate ES <-> EN cleanly
+            win.set_language("en", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.gb_int_discord.title(), i18n.tr("settings.int_discord_group"))
+            self.assertEqual(win.lyrics_panel.lbl_title.text(), i18n.tr("lyrics.title"))
+            win.set_language("es", notify=False)
+            self._app.processEvents()
+            self.assertEqual(sv.gb_int_discord.title(), i18n.tr("settings.int_discord_group"))
+            self.assertEqual(win.lyrics_panel.lbl_title.text(), i18n.tr("lyrics.title"))
+        finally:
+            i18n.set_language("es")
+            win.close()
+
 
 def i18n_qt_horiz():
     from PySide6.QtCore import Qt

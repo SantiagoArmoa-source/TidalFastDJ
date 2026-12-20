@@ -135,6 +135,13 @@ class AppConfig:
     tidal_preferred_quality: str
     tidal_fallback_quality: str
 
+    # Integraciones opcionales (Discord Rich Presence y Scrobbling)
+    discord_client_id: str = ""
+    listenbrainz_token: str = ""
+    lastfm_api_key: str = ""
+    lastfm_api_secret: str = ""
+    lastfm_session_key: str = ""
+
     @property
     def has_gemini_config(self) -> bool:
         return bool(self.gemini_api_key and self.gemini_api_key != "your_gemini_api_key_here")
@@ -158,6 +165,11 @@ def load_config() -> AppConfig:
         or "pt-BR-FranciscaNeural",
         tidal_preferred_quality=os.getenv("TIDAL_PREFERRED_QUALITY", "HI_RES_LOSSLESS").strip().upper(),
         tidal_fallback_quality=os.getenv("TIDAL_FALLBACK_QUALITY", "LOSSLESS").strip().upper(),
+        discord_client_id=os.getenv("DISCORD_CLIENT_ID", "").strip(),
+        listenbrainz_token=os.getenv("LISTENBRAINZ_TOKEN", "").strip(),
+        lastfm_api_key=os.getenv("LASTFM_API_KEY", "").strip(),
+        lastfm_api_secret=os.getenv("LASTFM_API_SECRET", "").strip(),
+        lastfm_session_key=os.getenv("LASTFM_SESSION_KEY", "").strip(),
     )
 
 

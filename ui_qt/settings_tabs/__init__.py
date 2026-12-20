@@ -9,6 +9,7 @@ from ui_qt.settings_tabs.appearance_tab import (
 )
 from ui_qt.settings_tabs.audio_tab import build_audio_section
 from ui_qt.settings_tabs.cache_tab import build_cache_section
+from ui_qt.settings_tabs.integrations_tab import build_integrations_section
 from ui_qt.settings_tabs.memory_tab import build_memory_section
 from ui_qt.settings_tabs.common import (
     blocked_signals,
@@ -31,6 +32,7 @@ __all__ = [
     "build_appearance_section",
     "build_audio_section",
     "build_cache_section",
+    "build_integrations_section",
     "build_memory_section",
     "build_voices_section",
     "make_grid",

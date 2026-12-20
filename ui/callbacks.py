@@ -102,6 +102,11 @@ class DesktopCallbacks:
     on_import_memory_json: Optional[Callable[[str], int]] = None
     on_replaygain_change: Optional[Callable[[str], None]] = None
     on_transition_fade_change: Optional[Callable[[int], None]] = None
+    on_discord_rpc_toggle: Optional[Callable[[bool], None]] = None
+    on_scrobble_listenbrainz_toggle: Optional[Callable[[bool], None]] = None
+    on_scrobble_lastfm_toggle: Optional[Callable[[bool], None]] = None
+    on_integrations_creds_saved: Optional[Callable[[dict[str, str]], None]] = None
+    on_lyrics_panel_toggled: Optional[Callable[[bool], None]] = None
 
 
 def _format_mmss(seconds: float) -> str:

@@ -12,6 +12,7 @@ import logging
 import platform
 import sys
 import threading
+import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
@@ -27,6 +28,8 @@ from dj_brain import BrainConfigError, DJBrain
 from dj_memory import DJMemory
 from dj_session import CuratedBlock, DJSession
 from i18n import set_language as i18n_set_language, tr
+from integrations import IntegrationsManager
+from lyrics_service import LyricsResult, LyricsService
 from skin_manager import SkinManager
 from tidal_engine import (
     AlbumSummary,
@@ -41,6 +44,7 @@ from ui.callbacks import DesktopCallbacks
 from ui_qt.main_window import TidalFastQtWindow
 from user_prefs import UserPreferences
 from voice_engine import VoiceEngine
+from windows_media import WindowsMediaController
 
 logger = logging.getLogger("tidalfast.qt.main")
 
@@ -141,6 +145,18 @@ class TidalFastQtApp:
         self.voice.set_muted(self.prefs.dj_muted)
         self._saving_playlist_lock = threading.Lock()
         self._saving_playlist = False
+        self._active_track_meta: Optional[TrackMetadata] = None
+        self._lyrics_panel_visible: bool = False
+        self._lyrics_req_gen: int = 0
+        self._stop_pending_until: float = 0.0
+        self.windows_media = WindowsMediaController(on_command=self._handle_media_command)
+        self.lyrics = LyricsService()
+        self.integrations = IntegrationsManager(
+            discord_enabled=bool(getattr(self.prefs, "discord_rpc_enabled", False)),
+            listenbrainz_enabled=bool(getattr(self.prefs, "scrobble_listenbrainz_enabled", False)),
+            lastfm_enabled=bool(getattr(self.prefs, "scrobble_lastfm_enabled", False)),
+            credentials_getter=self._get_integration_credentials,
+        )
 
         self.skin_manager = SkinManager()
         try:
@@ -251,11 +267,20 @@ class TidalFastQtApp:
                 on_import_memory_json=self._handle_import_memory_json,
                 on_replaygain_change=self._handle_replaygain_change,
                 on_transition_fade_change=self._handle_transition_fade_change,
+                on_discord_rpc_toggle=self._handle_discord_rpc_toggle,
+                on_scrobble_listenbrainz_toggle=self._handle_scrobble_lb_toggle,
+                on_scrobble_lastfm_toggle=self._handle_scrobble_lfm_toggle,
+                on_integrations_creds_saved=self._handle_integrations_creds_saved,
+                on_lyrics_panel_toggled=self._handle_lyrics_panel_toggled,
             ),
         )
 
         self.ui.set_stats(self.memory.get_stats())
         self.ui.show()
+        try:
+            self.windows_media.attach(int(self.ui.winId()))
+        except Exception:
+            logger.debug("No se pudo adjuntar Windows SMTC al iniciar", exc_info=True)
 
         self.tidal: Optional[TidalEngine] = None
         self.brain: Optional[DJBrain] = None
@@ -388,6 +413,7 @@ class TidalFastQtApp:
         tag = self.session.current_block.vibe_tag if (self.session and self.session.current_block) else "LIVE"
         self.ui.set_track_info(meta.artist, meta.title, _format_quality_badge(stream_info), tag)
         self.ui.set_cover_url(meta.cover_url)
+        self._notify_track_started(meta)
 
     def _handle_start_or_vibe(self) -> None:
         if self._closing or self.session is None:
@@ -411,6 +437,7 @@ class TidalFastQtApp:
     def _handle_play(self) -> None:
         if self._closing:
             return
+        self._stop_pending_until = 0.0
         if self.session is not None:
             self._pool.submit(self.session.resume_playback)
             return
@@ -432,6 +459,7 @@ class TidalFastQtApp:
     def _handle_play_pause(self) -> None:
         if self._closing:
             return
+        self._stop_pending_until = 0.0
         if self.session is not None:
             self._pool.submit(self.session.play_pause)
         else:
@@ -446,6 +474,12 @@ class TidalFastQtApp:
             self.ui.set_cover_url(None)
         else:
             self.audio.stop_music()
+        self._active_track_meta = None
+        self._stop_pending_until = time.monotonic() + 2.0
+        self.windows_media.set_playback_state("stopped")
+        self.integrations.on_stopped()
+        if self._lyrics_panel_visible:
+            self.ui.set_lyrics_status("lyrics.idle", "", "")
 
     def _handle_next_track(self) -> None:
         if self._closing or self.session is None:
@@ -908,7 +942,112 @@ class TidalFastQtApp:
             "sync_likes_to_tidal": bool(getattr(self.prefs, "sync_likes_to_tidal", False)),
             "dj_persona": getattr(self.prefs, "dj_persona", "warm_fm"),
             "dj_speech_frequency": getattr(self.prefs, "dj_speech_frequency", "per_block"),
+            "discord_rpc_enabled": bool(getattr(self.prefs, "discord_rpc_enabled", False)),
+            "scrobble_listenbrainz_enabled": bool(getattr(self.prefs, "scrobble_listenbrainz_enabled", False)),
+            "scrobble_lastfm_enabled": bool(getattr(self.prefs, "scrobble_lastfm_enabled", False)),
+            "discord_client_id": settings.discord_client_id,
+            "listenbrainz_token": settings.listenbrainz_token,
+            "lastfm_api_key": settings.lastfm_api_key,
+            "lastfm_api_secret": settings.lastfm_api_secret,
+            "lastfm_session_key": settings.lastfm_session_key,
         }
+
+    def _get_integration_credentials(self) -> dict[str, str]:
+        return {
+            "discord_client_id": settings.discord_client_id,
+            "listenbrainz_token": settings.listenbrainz_token,
+            "lastfm_api_key": settings.lastfm_api_key,
+            "lastfm_api_secret": settings.lastfm_api_secret,
+            "lastfm_session_key": settings.lastfm_session_key,
+        }
+
+    def _handle_media_command(self, cmd: str) -> None:
+        if self._closing:
+            return
+        dispatch = {
+            "play": self._handle_play,
+            "pause": self._handle_pause,
+            "play_pause": self._handle_play_pause,
+            "next": self._handle_next_track,
+            "previous": self._handle_prev_track,
+            "stop": self._handle_stop,
+        }
+        handler = dispatch.get(cmd)
+        if handler is not None:
+            handler()
+
+    def _notify_track_started(self, meta: TrackMetadata) -> None:
+        self._active_track_meta = meta
+        self._stop_pending_until = 0.0
+        self.windows_media.set_metadata(
+            title=meta.title,
+            artist=meta.artist,
+            album=meta.album or "",
+            cover_url=meta.cover_url,
+        )
+        self.windows_media.set_playback_state("playing")
+        self.windows_media.set_timeline(0.0, float(meta.duration or 0.0), force=True)
+        self.integrations.on_track_started(
+            artist=meta.artist,
+            title=meta.title,
+            album=meta.album or "",
+            duration_sec=float(meta.duration or 0.0),
+        )
+        if self._lyrics_panel_visible:
+            self._request_lyrics_for(meta)
+
+    def _request_lyrics_for(self, meta: TrackMetadata) -> None:
+        self._lyrics_req_gen += 1
+        gen = self._lyrics_req_gen
+        self.ui.set_lyrics_status("lyrics.loading", meta.artist, meta.title)
+
+        def _on_ready(res: LyricsResult) -> None:
+            if not self._closing and self._lyrics_panel_visible and gen == self._lyrics_req_gen:
+                self.ui.set_lyrics_result(res, meta.artist, meta.title)
+
+        self.lyrics.fetch_async(
+            artist=meta.artist,
+            title=meta.title,
+            album=meta.album or "",
+            duration_sec=float(meta.duration or 0.0),
+            callback=_on_ready,
+        )
+
+    def _handle_lyrics_panel_toggled(self, visible: bool) -> None:
+        self._lyrics_panel_visible = bool(visible)
+        if not self._lyrics_panel_visible:
+            return
+        meta = self._active_track_meta
+        if meta is not None:
+            self._request_lyrics_for(meta)
+        else:
+            self.ui.set_lyrics_status("lyrics.idle", "", "")
+
+    def _handle_discord_rpc_toggle(self, enabled: bool) -> None:
+        if self._closing:
+            return
+        flag = bool(enabled)
+        self.prefs.update(discord_rpc_enabled=flag, immediate=True)
+        self.integrations.set_enabled(discord_rpc_enabled=flag)
+
+    def _handle_scrobble_lb_toggle(self, enabled: bool) -> None:
+        if self._closing:
+            return
+        flag = bool(enabled)
+        self.prefs.update(scrobble_listenbrainz_enabled=flag, immediate=True)
+        self.integrations.set_enabled(scrobble_listenbrainz_enabled=flag)
+
+    def _handle_scrobble_lfm_toggle(self, enabled: bool) -> None:
+        if self._closing:
+            return
+        flag = bool(enabled)
+        self.prefs.update(scrobble_lastfm_enabled=flag, immediate=True)
+        self.integrations.set_enabled(scrobble_lastfm_enabled=flag)
+
+    def _handle_integrations_creds_saved(self, _status_map: dict[str, str]) -> None:
+        if self._closing:
+            return
+        refresh_settings()
 
     def _handle_load_home(self) -> None:
         if self._closing:
@@ -1072,6 +1211,7 @@ class TidalFastQtApp:
                     self.audio.play_music(info.url, is_dash=info.is_dash, manifest_xml=info.manifest_xml)
                     self.ui.set_track_info(info.metadata.artist, info.metadata.title, _format_quality_badge(info), "PLAYER")
                     self.ui.set_cover_url(info.metadata.cover_url)
+                    self._notify_track_started(info.metadata)
             except Exception as exc:
                 self.ui.set_dj_state("error", f"Error stream: {exc}")
 
@@ -1149,14 +1289,33 @@ class TidalFastQtApp:
             return
         try:
             st = self.audio.get_status()
+            is_playing = not st["idle"] and not st["paused"]
+            is_paused = bool(st["paused"])
             self.ui.set_playback_state(
                 position=st["position"],
                 duration=st["duration"],
-                is_playing=not st["idle"] and not st["paused"],
-                is_paused=st["paused"],
+                is_playing=is_playing,
+                is_paused=is_paused,
                 volume=st["base_volume"],
                 dj_volume=st["voice_volume"],
             )
+            stopping_guard = time.monotonic() < self._stop_pending_until
+            if stopping_guard and not is_playing:
+                self._stop_pending_until = 0.0
+                stopping_guard = False
+
+            if stopping_guard:
+                self.windows_media.set_playback_state("stopped")
+            else:
+                smtc_state = "playing" if is_playing else ("paused" if is_paused else "stopped")
+                self.windows_media.set_playback_state(smtc_state)
+                if is_playing or is_paused:
+                    self.windows_media.set_timeline(float(st["position"] or 0.0), float(st["duration"] or 0.0))
+                self.integrations.on_playback_progress(
+                    position_sec=float(st["position"] or 0.0),
+                    duration_sec=float(st["duration"] or 0.0),
+                    is_playing=is_playing,
+                )
             if self.session is not None:
                 sleep_st = self.session.get_sleep_timer_state()
                 if sleep_st.get("active"):
@@ -1176,6 +1335,18 @@ class TidalFastQtApp:
             self._poll_timer.stop()
         except Exception:
             pass
+        try:
+            self.windows_media.close()
+        except Exception:
+            logger.debug("Error cerrando Windows SMTC al cerrar", exc_info=True)
+        try:
+            self.integrations.close()
+        except Exception:
+            logger.debug("Error cerrando integraciones al cerrar", exc_info=True)
+        try:
+            self.lyrics.close()
+        except Exception:
+            logger.debug("Error cerrando servicio de letras al cerrar", exc_info=True)
         if self.session is not None:
             try:
                 self.session.shutdown(transition_timeout=1.5)

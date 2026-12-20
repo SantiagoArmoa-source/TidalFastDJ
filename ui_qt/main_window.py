@@ -62,6 +62,7 @@ from ui_qt.browser_views_qt import (
 )
 from ui_qt.cover_cache_qt import QtCoverArtCache
 from ui_qt.dj_console_qt import DJConsoleWidget
+from ui_qt.lyrics_panel_qt import LyricsPanelWidget
 from ui_qt.models import (
     CardListModel,
     SidebarPlaylistDelegate,
@@ -141,6 +142,8 @@ _BRIDGE_CONNECTIONS: tuple[tuple[str, str], ...] = (
     ("sig_queue_state", "_on_queue_state"),
     ("sig_sleep_timer_state", "_on_sleep_timer_state"),
     ("sig_save_playlist_busy", "_on_save_playlist_busy"),
+    ("sig_lyrics_result", "_on_lyrics_result"),
+    ("sig_lyrics_status", "_on_lyrics_status"),
     ("sig_restore_from_tray", "_do_restore_from_tray"),
     ("sig_request_close", "close"),
 )
@@ -233,6 +236,8 @@ class UIBridge(QObject):
     sig_queue_state = Signal(object)
     sig_sleep_timer_state = Signal(object)
     sig_save_playlist_busy = Signal(bool)
+    sig_lyrics_result = Signal(object, str, str)
+    sig_lyrics_status = Signal(str, str, str)
     sig_restore_from_tray = Signal()
     sig_request_close = Signal()
 
@@ -399,6 +404,8 @@ class TidalFastQtWindow(QMainWindow):
     set_queue_state = _make_bridge_emitter("sig_queue_state", lambda items: (list(items),))
     set_sleep_timer_state = _make_bridge_emitter("sig_sleep_timer_state", lambda st: (dict(st),))
     set_save_playlist_busy = _make_bridge_emitter("sig_save_playlist_busy", lambda b: (bool(b),))
+    set_lyrics_result = _make_bridge_emitter("sig_lyrics_result", lambda res, artist, title: (res, str(artist or ""), str(title or "")))
+    set_lyrics_status = _make_bridge_emitter("sig_lyrics_status", lambda key, artist, title: (str(key), str(artist or ""), str(title or "")))
     restore_from_tray = _make_bridge_emitter("sig_restore_from_tray")
 
     def set_track_info(self, artist: str, title: str, quality_label: str, vibe_tag: str = "") -> None:
@@ -631,6 +638,7 @@ class TidalFastQtWindow(QMainWindow):
         self.ai_dj_page = QWidget()
         dj_page_lay = QHBoxLayout(self.ai_dj_page)
         dj_page_lay.setContentsMargins(8, 8, 8, 8)
+        dj_page_lay.setSpacing(8)
         self.dj_console = DJConsoleWidget(
             skin,
             initial_volume=self._volume,
@@ -639,8 +647,11 @@ class TidalFastQtWindow(QMainWindow):
             initial_eq_gains=initial_eq_gains,
         )
         self.dj_console.setMaximumWidth(620)
+        self.lyrics_panel = LyricsPanelWidget(skin, parent=self.ai_dj_page)
+        self.lyrics_panel.setVisible(False)
         dj_page_lay.addStretch(1)
         dj_page_lay.addWidget(self.dj_console, 4)
+        dj_page_lay.addWidget(self.lyrics_panel, 2)
         dj_page_lay.addStretch(1)
         self.stack.addWidget(self.ai_dj_page)
 
@@ -793,6 +804,7 @@ class TidalFastQtWindow(QMainWindow):
         dc.queue_remove_requested.connect(self._on_queue_remove_clicked)
         dc.queue_clear_requested.connect(self._on_queue_clear_clicked)
         dc.sleep_timer_selected.connect(self._on_sleep_timer_selected)
+        dc.lyrics_toggled.connect(self._on_lyrics_panel_toggled)
 
         for btn, slot in (
             (dc.btn_prev, self.cb.on_prev_track),
@@ -1345,6 +1357,8 @@ class TidalFastQtWindow(QMainWindow):
         self.bb_dur_lbl.setText(_format_mmss(self._duration))
         self.dj_console.update_counters(self._position, self._duration, self._affinity_count)
         self.dj_console.stage.set_playback(dj_state=self._dj_state, is_paused=self._is_paused, position=self._position)
+        if self.lyrics_panel.isVisible():
+            self.lyrics_panel.update_position(self._position)
         self._update_shade_label()
         if state_changed:
             self._refresh_toggle_styles()
@@ -1494,6 +1508,32 @@ class TidalFastQtWindow(QMainWindow):
         if self.cb.on_sleep_timer_change is not None:
             self.cb.on_sleep_timer_change(str(mode))
 
+    def _on_lyrics_panel_toggled(self, visible: bool) -> None:
+        if self._mode == "mini":
+            if self.dj_console.btn_lyrics.isChecked():
+                prev = self.dj_console.btn_lyrics.blockSignals(True)
+                try:
+                    self.dj_console.btn_lyrics.setChecked(False)
+                finally:
+                    self.dj_console.btn_lyrics.blockSignals(prev)
+            self.lyrics_panel.setVisible(False)
+            if self.cb.on_lyrics_panel_toggled is not None:
+                self.cb.on_lyrics_panel_toggled(False)
+            return
+        flag = bool(visible)
+        self.lyrics_panel.setVisible(flag)
+        if self.cb.on_lyrics_panel_toggled is not None:
+            self.cb.on_lyrics_panel_toggled(flag)
+
+    def _on_lyrics_result(self, result: object, artist: str, title: str) -> None:
+        self.lyrics_panel.set_track_header(artist, title)
+        if hasattr(result, "status"):
+            self.lyrics_panel.apply_result(result)  # type: ignore[arg-type]
+
+    def _on_lyrics_status(self, key: str, artist: str, title: str) -> None:
+        self.lyrics_panel.set_track_header(artist, title)
+        self.lyrics_panel.show_status(key)
+
     # ------------------------------------------------------------------
     # Acciones de UI, Skins, Modos Full/Mini/Windowshade y CFG
     # ------------------------------------------------------------------
@@ -1602,6 +1642,9 @@ class TidalFastQtWindow(QMainWindow):
             for w in (self.search_frame, self.btn_nav_back, self.sidebar, self.bottom_bar):
                 w.setVisible(False)
             self.dj_console.set_mini_mode(True)
+            self.lyrics_panel.setVisible(False)
+            if self.cb.on_lyrics_panel_toggled is not None:
+                self.cb.on_lyrics_panel_toggled(False)
             self._show_center_view("ai_dj")
             self._sync_mode_labels()
             self._update_mini_geometry(recenter=True)
@@ -1612,6 +1655,10 @@ class TidalFastQtWindow(QMainWindow):
             self.dj_console.btn_zoom.setText("1x")
             self.dj_console.apply_scale(1.0)
             self.dj_console.set_mini_mode(False)
+            want_lyrics = self.dj_console.btn_lyrics.isChecked()
+            self.lyrics_panel.setVisible(want_lyrics)
+            if self.cb.on_lyrics_panel_toggled is not None:
+                self.cb.on_lyrics_panel_toggled(want_lyrics)
             self.shade_frame.setVisible(False)
             for w in (self.topbar, self.workspace, self.search_frame, self.btn_nav_back, self.sidebar, self.bottom_bar):
                 w.setVisible(True)
@@ -1899,6 +1946,7 @@ class TidalFastQtWindow(QMainWindow):
             self.bb_quality.setText(badge)
 
         self.dj_console.retranslate_ui()
+        self.lyrics_panel.retranslate_ui()
         self.settings_view.retranslate_ui()
         self._refresh_toggle_styles()
 
@@ -1945,6 +1993,7 @@ class TidalFastQtWindow(QMainWindow):
             self.col_tracks_model,
             self.det_tracks_model,
             self.dj_console,
+            self.lyrics_panel,
             self.settings_view,
         ):
             target.set_skin(skin)

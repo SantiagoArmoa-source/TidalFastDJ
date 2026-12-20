@@ -7,6 +7,7 @@ dj_memory.db
 *.db-wal
 *.db-shm
 track_cache.json
+lyrics_cache.json
 user_prefs.json
 audit/
 REPORTE_*.md

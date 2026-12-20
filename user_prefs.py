@@ -73,6 +73,9 @@ PUBLIC_PREF_KEYS: frozenset[str] = frozenset(
         "replaygain_mode",
         "transition_fade_ms",
         "device_profiles",
+        "discord_rpc_enabled",
+        "scrobble_listenbrainz_enabled",
+        "scrobble_lastfm_enabled",
     }
 )
 
@@ -223,6 +226,9 @@ class UserPreferences:
         self.replaygain_mode: str = DEFAULT_REPLAYGAIN_MODE
         self.transition_fade_ms: int = DEFAULT_TRANSITION_FADE_MS
         self.device_profiles: dict[str, dict[str, Any]] = {}
+        self.discord_rpc_enabled: bool = False
+        self.scrobble_listenbrainz_enabled: bool = False
+        self.scrobble_lastfm_enabled: bool = False
 
         self.load()
 
@@ -336,6 +342,12 @@ class UserPreferences:
                 self.transition_fade_ms = DEFAULT_TRANSITION_FADE_MS
             if "device_profiles" in raw:
                 self.device_profiles = _sanitize_device_profiles(raw.get("device_profiles"))
+            if isinstance(raw.get("discord_rpc_enabled"), bool):
+                self.discord_rpc_enabled = raw["discord_rpc_enabled"]
+            if isinstance(raw.get("scrobble_listenbrainz_enabled"), bool):
+                self.scrobble_listenbrainz_enabled = raw["scrobble_listenbrainz_enabled"]
+            if isinstance(raw.get("scrobble_lastfm_enabled"), bool):
+                self.scrobble_lastfm_enabled = raw["scrobble_lastfm_enabled"]
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
@@ -373,6 +385,9 @@ class UserPreferences:
                 }
                 for dev_id, prof in self.device_profiles.items()
             },
+            "discord_rpc_enabled": self.discord_rpc_enabled,
+            "scrobble_listenbrainz_enabled": self.scrobble_listenbrainz_enabled,
+            "scrobble_lastfm_enabled": self.scrobble_lastfm_enabled,
         }
 
     def get_device_profile(self, device_id: str) -> Optional[dict[str, Any]]:
@@ -518,6 +533,9 @@ class UserPreferences:
                     "close_to_tray",
                     "gemini_auto_fallback",
                     "sync_likes_to_tidal",
+                    "discord_rpc_enabled",
+                    "scrobble_listenbrainz_enabled",
+                    "scrobble_lastfm_enabled",
                 ):
                     if isinstance(val, bool):
                         setattr(self, key, val)

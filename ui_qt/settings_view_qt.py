@@ -59,6 +59,7 @@ from ui_qt.settings_tabs import (
     build_appearance_section,
     build_audio_section,
     build_cache_section,
+    build_integrations_section,
     build_memory_section,
     build_voices_section,
     new_section_page as _new_section_page,
@@ -91,6 +92,7 @@ SETTINGS_SECTIONS: tuple[tuple[str, str], ...] = (
     ("cache", "settings.tab_cache"),
     ("voices", "settings.tab_voices"),
     ("memory", "settings.tab_memory"),
+    ("integrations", "settings.tab_integrations"),
 )
 
 _BUILTIN_VOICE_IDS: frozenset[str] = frozenset(vid.lower() for vid, _, _ in AVAILABLE_VOICES)
@@ -169,6 +171,7 @@ class SettingsViewWidget(QWidget):
         self._build_cache_section()
         self._build_voices_section()
         self._build_memory_section()
+        self._build_integrations_section()
 
         self.select_section("account", refresh=False)
 
@@ -214,6 +217,9 @@ class SettingsViewWidget(QWidget):
     def _build_memory_section(self) -> None:
         build_memory_section(self)
 
+    def _build_integrations_section(self) -> None:
+        build_integrations_section(self)
+
     # ------------------------------------------------------------------
     # Internacionalización en vivo (`retranslate_ui`)
     # ------------------------------------------------------------------
@@ -243,6 +249,9 @@ class SettingsViewWidget(QWidget):
             (self.gb_mem_summary, "settings.memory_summary_group"),
             (self.gb_mem_cooldowns, "settings.memory_cooldowns_group"),
             (self.gb_mem_io, "settings.memory_io_group"),
+            (self.gb_int_discord, "settings.int_discord_group"),
+            (self.gb_int_lb, "settings.int_lb_group"),
+            (self.gb_int_lfm, "settings.int_lfm_group"),
         ):
             gb.setTitle(tr(key))
 
@@ -296,6 +305,16 @@ class SettingsViewWidget(QWidget):
             (self.btn_mem_unblock, "settings.memory_unblock"),
             (self.btn_mem_export, "settings.memory_export"),
             (self.btn_mem_import, "settings.memory_import"),
+            (self.chk_discord_rpc, "settings.int_discord_enabled"),
+            (self.lbl_discord_client_id, "settings.int_discord_client_id"),
+            (self.chk_scrobble_lb, "settings.int_lb_enabled"),
+            (self.lbl_lb_token, "settings.int_lb_token"),
+            (self.chk_scrobble_lfm, "settings.int_lfm_enabled"),
+            (self.lbl_lfm_api_key, "settings.int_lfm_api_key"),
+            (self.lbl_lfm_api_secret, "settings.int_lfm_api_secret"),
+            (self.lbl_lfm_session_key, "settings.int_lfm_session_key"),
+            (self.btn_save_int_creds, "settings.int_save_creds"),
+            (self.lbl_int_creds_hint, "settings.int_creds_hint"),
         ):
             w.setText(tr(key))
 
@@ -304,6 +323,8 @@ class SettingsViewWidget(QWidget):
             (self.txt_manual_voice_id, "settings.voices_shortname_placeholder"),
             (self.txt_manual_voice_label, "settings.voices_label_placeholder"),
             (self.txt_voice_filter, "settings.voices_filter_placeholder"),
+            (self.txt_discord_client_id, "settings.int_discord_placeholder"),
+            (self.txt_lb_token, "settings.int_lb_placeholder"),
         ):
             le.setPlaceholderText(tr(key))
 
@@ -380,7 +401,7 @@ class SettingsViewWidget(QWidget):
                 self._sync_bg_controls()
             elif section_id == "memory":
                 self.refresh_memory_panel()
-            elif section_id in ("account", "audio", "voices"):
+            elif section_id in ("account", "audio", "voices", "integrations"):
                 self.refresh_from_snapshot()
 
     def set_skin(self, skin: Skin) -> None:
@@ -467,6 +488,25 @@ class SettingsViewWidget(QWidget):
             str(data.get("dj_speech_frequency", DEFAULT_DJ_SPEECH_FREQUENCY)),
             fallback_index=0,
         )
+
+        with _blocked_signals(self.chk_discord_rpc):
+            self.chk_discord_rpc.setChecked(bool(data.get("discord_rpc_enabled", False)))
+        with _blocked_signals(self.chk_scrobble_lb):
+            self.chk_scrobble_lb.setChecked(bool(data.get("scrobble_listenbrainz_enabled", False)))
+        with _blocked_signals(self.chk_scrobble_lfm):
+            self.chk_scrobble_lfm.setChecked(bool(data.get("scrobble_lastfm_enabled", False)))
+
+        int_fields = (
+            (self.txt_discord_client_id, "discord_client_id", settings.discord_client_id),
+            (self.txt_lb_token, "listenbrainz_token", settings.listenbrainz_token),
+            (self.txt_lfm_api_key, "lastfm_api_key", settings.lastfm_api_key),
+            (self.txt_lfm_api_secret, "lastfm_api_secret", settings.lastfm_api_secret),
+            (self.txt_lfm_session_key, "lastfm_session_key", settings.lastfm_session_key),
+        )
+        for widget, key, fallback in int_fields:
+            if not widget.hasFocus():
+                with _blocked_signals(widget):
+                    widget.setText(str(data.get(key, fallback) or ""))
 
     def refresh_stats(self, snap: Optional[dict[str, Any]] = None) -> None:
         data = self._resolve_snapshot(snap)
@@ -583,6 +623,33 @@ class SettingsViewWidget(QWidget):
     def _on_sync_likes_toggled(self, enabled: bool) -> None:
         if self._ui.cb.on_sync_likes_change is not None:
             self._ui.cb.on_sync_likes_change(bool(enabled))
+
+    def _on_discord_rpc_toggled(self, enabled: bool) -> None:
+        if self._ui.cb.on_discord_rpc_toggle is not None:
+            self._ui.cb.on_discord_rpc_toggle(bool(enabled))
+
+    def _on_scrobble_lb_toggled(self, enabled: bool) -> None:
+        if self._ui.cb.on_scrobble_listenbrainz_toggle is not None:
+            self._ui.cb.on_scrobble_listenbrainz_toggle(bool(enabled))
+
+    def _on_scrobble_lfm_toggled(self, enabled: bool) -> None:
+        if self._ui.cb.on_scrobble_lastfm_toggle is not None:
+            self._ui.cb.on_scrobble_lastfm_toggle(bool(enabled))
+
+    def _save_integration_credentials(self) -> None:
+        mapping = (
+            ("DISCORD_CLIENT_ID", self.txt_discord_client_id.text().strip()),
+            ("LISTENBRAINZ_TOKEN", self.txt_lb_token.text().strip()),
+            ("LASTFM_API_KEY", self.txt_lfm_api_key.text().strip()),
+            ("LASTFM_API_SECRET", self.txt_lfm_api_secret.text().strip()),
+            ("LASTFM_SESSION_KEY", self.txt_lfm_session_key.text().strip()),
+        )
+        for env_key, env_val in mapping:
+            save_env_setting(env_key, env_val)
+        refresh_settings()
+        self.lbl_int_creds_status.setText(tr("settings.int_creds_saved"))
+        if self._ui.cb.on_integrations_creds_saved is not None:
+            self._ui.cb.on_integrations_creds_saved({k: "set" if v else "" for k, v in mapping})
 
     def load_gemini_models_async(self) -> None:
         if self._closed:

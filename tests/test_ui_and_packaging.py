@@ -202,7 +202,9 @@ class UIAndPackagingTests(unittest.TestCase):
             build_exe._copy_runtime_resources(target_clean, ico_path, None)
             self.assertFalse((target_clean / "dj_memory.db").exists())
             self.assertFalse((target_clean / "dj_memory.json").exists())
+            self.assertFalse((target_clean / "lyrics_cache.json").exists())
             self.assertTrue((target_clean / ".env.example").is_file())
+            self.assertNotIn("lyrics_cache.json", build_exe.USER_DATA_FILES)
 
 
 if __name__ == "__main__":
