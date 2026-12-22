@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QModelIndex, QPoint, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -16,6 +17,9 @@ from PySide6.QtWidgets import (
     QMenu,
     QScrollArea,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -26,7 +30,7 @@ from skin_manager import Skin
 from tidal_engine import SearchCatalogResult, TrackMetadata
 from ui.callbacks import _clip
 from ui_qt.models import CardItemDelegate, CardListModel, TrackTableModel
-from ui_qt.widgets_qt import make_button
+from ui_qt.widgets_qt import make_button, set_widget_active
 
 if TYPE_CHECKING:
     from ui_qt.main_window import TidalFastQtWindow
@@ -113,8 +117,459 @@ class AdaptiveCardListView(QListView):
             self.setFixedHeight(target_h)
 
 
-def make_track_table(model: TrackTableModel) -> QTableView:
-    tv = QTableView()
+_ARTIST_SEP: str = ", "
+
+
+def normalize_track_artists(
+    artist_text: str,
+    artists: Any = None,
+    fallback_artist_id: Optional[int] = None,
+) -> tuple[tuple[Optional[int], str], ...]:
+    """Normaliza pares `(artist_id, name)` desde tuplas estructuradas o texto plano `'A, B'`."""
+    if artists:
+        parsed: list[tuple[Optional[int], str]] = []
+        for entry in artists:
+            if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                continue
+            raw_id, raw_name = entry[0], entry[1]
+            name = str(raw_name or "").strip()
+            if not name:
+                continue
+            aid: Optional[int] = None
+            if raw_id:
+                try:
+                    aid = int(raw_id)
+                except (TypeError, ValueError):
+                    aid = None
+            parsed.append((aid, name))
+        if parsed:
+            return tuple(parsed)
+
+    clean = str(artist_text or "").strip()
+    if not clean:
+        return ()
+    parts = [p.strip() for p in clean.split(_ARTIST_SEP) if p.strip()]
+    if len(parts) > 1:
+        return tuple((None, p) for p in parts)
+    aid_fb: Optional[int] = None
+    if fallback_artist_id:
+        try:
+            aid_fb = int(fallback_artist_id)
+        except (TypeError, ValueError):
+            aid_fb = None
+    return ((aid_fb, parts[0]),) if parts else ()
+
+
+def compute_artist_segments(
+    artists: tuple[tuple[Optional[int], str], ...],
+    rect: QRect,
+    font: QFont,
+) -> list[tuple[Optional[int], str, QRect, str, Optional[QRect]]]:
+    """Calcula `(artist_id, full_name, seg_rect, drawn_text, sep_rect_before)` dentro de `rect`.
+
+    Nunca devuelve un separador `", "` colgando al final si el siguiente artista no entra.
+    """
+    if not artists or not rect.isValid() or rect.width() <= 0 or rect.height() <= 0:
+        return []
+    fm = QFontMetrics(font)
+    sep_w = fm.horizontalAdvance(_ARTIST_SEP)
+    x = rect.x()
+    max_x = rect.x() + rect.width()
+    result: list[tuple[Optional[int], str, QRect, str, Optional[QRect]]] = []
+
+    for idx, (aid, full_name) in enumerate(artists):
+        name = (full_name or "").strip()
+        if not name:
+            continue
+        sep_rect: Optional[QRect] = None
+        seg_x = x
+        if result:
+            # Solo reservamos el separador si queda espacio real para mostrar algo del siguiente artista
+            rem_after_sep = max_x - (x + sep_w)
+            if rem_after_sep <= fm.horizontalAdvance("…") + 2:
+                break
+            sep_rect = QRect(x, rect.y(), sep_w, rect.height())
+            seg_x = x + sep_w
+
+        avail_w = max_x - seg_x
+        if avail_w <= 0:
+            break
+        drawn = fm.elidedText(name, Qt.TextElideMode.ElideRight, avail_w)
+        if not drawn or (result and drawn == "…"):
+            break
+        text_w = min(avail_w, fm.horizontalAdvance(drawn))
+        seg_rect = QRect(seg_x, rect.y(), max(1, text_w), rect.height())
+        result.append((aid, name, seg_rect, drawn, sep_rect))
+        x = seg_x + text_w
+        if drawn != name or x >= max_x:
+            break
+    return result
+
+
+class ClickableArtistLabel(QLabel):
+    """Etiqueta de artista clickeable en la barra Now Playing con segmentos por colaborador."""
+
+    clicked = Signal()
+    artist_clicked = Signal(int, str)
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None, skin: Optional[Skin] = None) -> None:
+        super().__init__(text, parent)
+        self.setObjectName("ClickableArtistLabel")
+        self.setMouseTracking(True)
+        self._skin: Optional[Skin] = skin
+        self._clickable: bool = False
+        self._artists: tuple[tuple[Optional[int], str], ...] = ()
+        self._hovered_seg: int = -1
+        self._pressed_seg: int = -1
+        self.setProperty("clickable", "false")
+
+    def set_skin(self, skin: Skin) -> None:
+        self._skin = skin
+        self.update()
+
+    def is_clickable(self) -> bool:
+        return self._clickable
+
+    def hovered_segment_index(self) -> int:
+        return self._hovered_seg
+
+    def set_artists(
+        self,
+        artist_text: str,
+        artists: Any = None,
+        fallback_artist_id: Optional[int] = None,
+    ) -> None:
+        self._artists = normalize_track_artists(artist_text, artists, fallback_artist_id=fallback_artist_id)
+        self._hovered_seg = -1
+        self._pressed_seg = -1
+        self.update()
+
+    def set_clickable(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._clickable == flag:
+            return
+        self._clickable = flag
+        self._hovered_seg = -1
+        self._pressed_seg = -1
+        self.setProperty("clickable", "true" if flag else "false")
+        if not flag:
+            self.unsetCursor()
+            self.setToolTip("")
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
+
+    def _segments(self) -> list[tuple[Optional[int], str, QRect, str, Optional[QRect]]]:
+        if not self._clickable:
+            return []
+        artists = self._artists or normalize_track_artists(self.text())
+        return compute_artist_segments(artists, self.contentsRect(), self.font())
+
+    def _segment_index_at(self, pos: QPoint) -> int:
+        for i, (_aid, _name, seg_rect, _drawn, _sep) in enumerate(self._segments()):
+            if seg_rect.contains(pos):
+                return i
+        return -1
+
+    def paintEvent(self, event) -> None:
+        if not self._clickable:
+            super().paintEvent(event)
+            return
+        segs = self._segments()
+        if not segs:
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        try:
+            base_color = self.palette().color(QPalette.ColorRole.WindowText)
+            if self._skin is not None:
+                base_color = QColor(self._skin.text_muted)
+                accent_color = QColor(self._skin.accent_color)
+            else:
+                accent_color = self.palette().color(QPalette.ColorRole.Link)
+            base_font = self.font()
+            hover_font = QFont(base_font)
+            hover_font.setUnderline(True)
+            align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+            for i, (_aid, _name, seg_rect, drawn, sep_rect) in enumerate(segs):
+                if sep_rect is not None:
+                    painter.setFont(base_font)
+                    painter.setPen(base_color)
+                    painter.drawText(sep_rect, align, _ARTIST_SEP)
+                if i == self._hovered_seg:
+                    painter.setFont(hover_font)
+                    painter.setPen(accent_color)
+                else:
+                    painter.setFont(base_font)
+                    painter.setPen(base_color)
+                painter.drawText(seg_rect, align, drawn)
+        finally:
+            painter.end()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self._clickable:
+            super().mouseMoveEvent(event)
+            return
+        pos = event.position().toPoint()
+        seg_idx = self._segment_index_at(pos)
+        if seg_idx != self._hovered_seg:
+            self._hovered_seg = seg_idx
+            self.update()
+        if seg_idx >= 0:
+            segs = self._segments()
+            if 0 <= seg_idx < len(segs):
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.setToolTip(tr("table.artist_tooltip", artist=segs[seg_idx][1]))
+        else:
+            self.unsetCursor()
+            self.setToolTip("")
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hovered_seg != -1:
+            self._hovered_seg = -1
+            self.update()
+        self.unsetCursor()
+        self.setToolTip("")
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._pressed_seg = -1
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
+            self._pressed_seg = self._segment_index_at(event.position().toPoint())
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        pressed_seg = self._pressed_seg
+        self._pressed_seg = -1
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton and pressed_seg >= 0:
+            pos = event.position().toPoint()
+            seg_idx = self._segment_index_at(pos)
+            if seg_idx == pressed_seg:
+                segs = self._segments()
+                if 0 <= seg_idx < len(segs):
+                    aid, name = segs[seg_idx][0], segs[seg_idx][1]
+                    self.artist_clicked.emit(int(aid) if aid else 0, name)
+                    self.clicked.emit()
+                    event.accept()
+                    return
+        super().mouseReleaseEvent(event)
+
+
+class TrackArtistDelegate(QStyledItemDelegate):
+    """Delegado que dibuja y subraya únicamente el segmento de artista bajo el cursor."""
+
+    PAD_X: int = 6
+
+    def __init__(self, skin: Skin, table_view: "TrackTableView", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._skin = skin
+        self._table = table_view
+
+    def set_skin(self, skin: Skin) -> None:
+        self._skin = skin
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if not index.isValid() or index.column() != TrackTableView.ARTIST_COL:
+            super().paint(painter, option, index)
+            return
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        if style is not None:
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+
+        raw_artists = index.data(TrackTableModel.ArtistsRole)
+        artists = normalize_track_artists(text, raw_artists)
+        text_area = opt.rect.adjusted(self.PAD_X, 0, -self.PAD_X, 0)
+        segs = compute_artist_segments(artists, text_area, opt.font)
+        if not segs:
+            return
+
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        base_color = QColor(self._skin.button_active_fg if selected else self._skin.text_muted)
+        hover_color = QColor(self._skin.button_active_fg if selected else self._skin.accent_color)
+        base_font = QFont(opt.font)
+        hover_font = QFont(opt.font)
+        hover_font.setUnderline(True)
+        hovered_row = self._table.hovered_artist_row()
+        hovered_seg = self._table.hovered_artist_segment()
+        align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+        painter.save()
+        try:
+            painter.setClipRect(text_area)
+            for i, (_aid, _name, seg_rect, drawn, sep_rect) in enumerate(segs):
+                if sep_rect is not None:
+                    painter.setFont(base_font)
+                    painter.setPen(base_color)
+                    painter.drawText(sep_rect, align, _ARTIST_SEP)
+                is_hov = (index.row() == hovered_row and i == hovered_seg)
+                painter.setFont(hover_font if is_hov else base_font)
+                painter.setPen(hover_color if is_hov else base_color)
+                painter.drawText(seg_rect, align, drawn)
+        finally:
+            painter.restore()
+
+
+class TrackTableView(QTableView):
+    """Tabla de pistas con segmentos de `Artista` clickeables sin disparar reproducción."""
+
+    ARTIST_COL: int = 2
+    artist_clicked = Signal(int, str)
+
+    def __init__(self, skin: Optional[Skin] = None, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._hovered_artist_row: int = -1
+        self._hovered_artist_seg: int = -1
+        self._pressed_artist_row: int = -1
+        self._pressed_artist_seg: int = -1
+        self._artist_click_handled: bool = False
+        self._artist_delegate: Optional[TrackArtistDelegate] = None
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        if skin is not None:
+            self._artist_delegate = TrackArtistDelegate(skin, self, self)
+            self.setItemDelegateForColumn(self.ARTIST_COL, self._artist_delegate)
+
+    def set_skin(self, skin: Skin) -> None:
+        if self._artist_delegate is None:
+            self._artist_delegate = TrackArtistDelegate(skin, self, self)
+            self.setItemDelegateForColumn(self.ARTIST_COL, self._artist_delegate)
+        else:
+            self._artist_delegate.set_skin(skin)
+        self.viewport().update()
+
+    def hovered_artist_row(self) -> int:
+        return self._hovered_artist_row
+
+    def hovered_artist_segment(self) -> int:
+        return self._hovered_artist_seg
+
+    def was_artist_click(self) -> bool:
+        return self._artist_click_handled
+
+    def _artist_segments_for_index(self, index: QModelIndex) -> list[tuple[Optional[int], str, QRect, str, Optional[QRect]]]:
+        cell_rect = self.visualRect(index)
+        if not cell_rect.isValid():
+            return []
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        raw_artists = index.data(TrackTableModel.ArtistsRole)
+        model = self.model()
+        fallback_aid = None
+        if isinstance(model, TrackTableModel):
+            track = model.track_at(index.row())
+            fallback_aid = getattr(track, "artist_id", None) if track is not None else None
+        artists = normalize_track_artists(text, raw_artists, fallback_artist_id=fallback_aid)
+        font_val = index.data(Qt.ItemDataRole.FontRole)
+        font = font_val if isinstance(font_val, QFont) else self.font()
+        pad_x = TrackArtistDelegate.PAD_X
+        text_area = cell_rect.adjusted(pad_x, 0, -pad_x, 0)
+        return compute_artist_segments(artists, text_area, font)
+
+    def _artist_segment_at(self, pos: QPoint) -> tuple[QModelIndex, int, Optional[int], str]:
+        idx = self.indexAt(pos)
+        if not idx.isValid() or idx.column() != self.ARTIST_COL:
+            return QModelIndex(), -1, None, ""
+        for i, (aid, name, seg_rect, _drawn, _sep) in enumerate(self._artist_segments_for_index(idx)):
+            if seg_rect.contains(pos):
+                return idx, i, aid, name
+        return idx, -1, None, ""
+
+    def _artist_text_rect(self, index: QModelIndex) -> QRect:
+        """Compatibilidad: devuelve el rectángulo del primer segmento de artista."""
+        segs = self._artist_segments_for_index(index)
+        return segs[0][2] if segs else QRect()
+
+    def is_artist_link_at(self, pos: QPoint) -> bool:
+        _idx, seg_idx, _aid, _name = self._artist_segment_at(pos)
+        return seg_idx >= 0
+
+    def _set_hovered_artist(self, row: int, seg: int) -> None:
+        if row == self._hovered_artist_row and seg == self._hovered_artist_seg:
+            return
+        old_row = self._hovered_artist_row
+        self._hovered_artist_row = row
+        self._hovered_artist_seg = seg
+        model = self.model()
+        if model is not None:
+            if old_row >= 0:
+                old_idx = model.index(old_row, self.ARTIST_COL)
+                if old_idx.isValid():
+                    self.viewport().update(self.visualRect(old_idx))
+            if row >= 0 and row != old_row:
+                new_idx = model.index(row, self.ARTIST_COL)
+                if new_idx.isValid():
+                    self.viewport().update(self.visualRect(new_idx))
+            elif row >= 0:
+                same_idx = model.index(row, self.ARTIST_COL)
+                if same_idx.isValid():
+                    self.viewport().update(self.visualRect(same_idx))
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position().toPoint()
+        idx, seg_idx, _aid, artist_name = self._artist_segment_at(pos)
+        if seg_idx >= 0 and idx.isValid():
+            self._set_hovered_artist(idx.row(), seg_idx)
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            if artist_name:
+                self.viewport().setToolTip(tr("table.artist_tooltip", artist=artist_name))
+        else:
+            self._set_hovered_artist(-1, -1)
+            self.viewport().unsetCursor()
+            self.viewport().setToolTip("")
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._set_hovered_artist(-1, -1)
+        self.viewport().unsetCursor()
+        self.viewport().setToolTip("")
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._artist_click_handled = False
+        self._pressed_artist_row = -1
+        self._pressed_artist_seg = -1
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx, seg_idx, _aid, _name = self._artist_segment_at(event.position().toPoint())
+            if seg_idx >= 0 and idx.isValid():
+                self._pressed_artist_row = idx.row()
+                self._pressed_artist_seg = seg_idx
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        pressed_row = self._pressed_artist_row
+        pressed_seg = self._pressed_artist_seg
+        self._pressed_artist_row = -1
+        self._pressed_artist_seg = -1
+        if event.button() == Qt.MouseButton.LeftButton and pressed_row >= 0 and pressed_seg >= 0:
+            idx, seg_idx, aid, artist_name = self._artist_segment_at(event.position().toPoint())
+            if idx.isValid() and idx.row() == pressed_row and seg_idx == pressed_seg:
+                self._artist_click_handled = True
+                try:
+                    super().mouseReleaseEvent(event)
+                finally:
+                    self._artist_click_handled = False
+                self.artist_clicked.emit(int(aid) if aid else 0, artist_name)
+                return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.is_artist_link_at(event.position().toPoint()):
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+def make_track_table(model: TrackTableModel, skin: Optional[Skin] = None) -> TrackTableView:
+    eff_skin = skin if skin is not None else getattr(model, "_skin", None)
+    tv = TrackTableView(skin=eff_skin)
     tv.setModel(model)
     tv.setAlternatingRowColors(True)
     tv.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -191,9 +646,10 @@ def add_track_section(
     sliced = tracks[:limit]
     t_model = TrackTableModel(win.skins.active_skin, container)
     t_model.set_tracks(sliced)
-    tv = make_track_table(t_model)
+    tv = make_track_table(t_model, skin=win.skins.active_skin)
     tv.setFixedHeight(min(max_h, max(120, len(sliced) * 32 + 30)))
-    tv.clicked.connect(lambda idx, m=t_model, st=source_title: win._play_from_table(m, idx, st))
+    tv.clicked.connect(lambda idx, m=t_model, st=source_title, t=tv: None if t.was_artist_click() else win._play_from_table(m, idx, st))
+    tv.artist_clicked.connect(win._navigate_to_artist)
     attach_track_context_menu(win, tv, t_model)
     layout.addWidget(tv)
 
@@ -249,10 +705,11 @@ def build_collection_page(
     win.col_inner_stack.addWidget(win.col_cards_view)
 
     win.col_tracks_model = TrackTableModel(skin, win)
-    win.col_tracks_view = make_track_table(win.col_tracks_model)
+    win.col_tracks_view = make_track_table(win.col_tracks_model, skin=skin)
     win.col_tracks_view.clicked.connect(
-        lambda idx: win._play_from_table(win.col_tracks_model, idx, tr("collection.favorites_sub"))
+        lambda idx: None if win.col_tracks_view.was_artist_click() else win._play_from_table(win.col_tracks_model, idx, tr("collection.favorites_sub"))
     )
+    win.col_tracks_view.artist_clicked.connect(win._navigate_to_artist)
     attach_track_context_menu(win, win.col_tracks_view, win.col_tracks_model)
     win.col_inner_stack.addWidget(win.col_tracks_view)
     col_lay.addWidget(win.col_inner_stack, 1)
@@ -286,20 +743,86 @@ def build_detail_page(win: "TidalFastQtWindow", skin: Skin) -> None:
     win.det_sub_lbl.setObjectName("MutedLabel")
     win.det_play_all_btn = make_button(tr("detail.play_all"), slot=win._play_all_detail)
     win.det_play_all_btn.setProperty("active", "true")
+    win.det_tab_top_tracks_btn = make_button(tr("detail.tab_top_tracks"), slot=lambda: win._switch_detail_tab("tracks"))
+    win.det_tab_albums_btn = make_button(tr("detail.tab_albums"), slot=lambda: win._switch_detail_tab("albums"))
+    win.det_tab_singles_btn = make_button(tr("detail.tab_singles"), slot=lambda: win._switch_detail_tab("singles"))
+    set_widget_active(win.det_tab_top_tracks_btn, True)
+    set_widget_active(win.det_tab_albums_btn, False)
+    set_widget_active(win.det_tab_singles_btn, False)
+    win.det_tab_top_tracks_btn.setVisible(False)
+    win.det_tab_albums_btn.setVisible(False)
+    win.det_tab_singles_btn.setVisible(False)
+
+    det_actions = QHBoxLayout()
+    det_actions.setSpacing(6)
+    det_actions.addWidget(win.det_play_all_btn)
+    det_actions.addWidget(win.det_tab_top_tracks_btn)
+    det_actions.addWidget(win.det_tab_albums_btn)
+    det_actions.addWidget(win.det_tab_singles_btn)
+    det_actions.addStretch(1)
+
     det_meta.addWidget(win.det_title_lbl)
     det_meta.addWidget(win.det_sub_lbl)
-    det_meta.addWidget(win.det_play_all_btn, 0, Qt.AlignmentFlag.AlignLeft)
+    det_meta.addLayout(det_actions)
     det_meta.addStretch(1)
     dh_lay.addLayout(det_meta, 1)
     det_lay.addWidget(win.det_hdr)
 
+    win.det_content_stack = QStackedWidget()
     win.det_tracks_model = TrackTableModel(skin, win)
-    win.det_tracks_view = make_track_table(win.det_tracks_model)
+    win.det_tracks_view = make_track_table(win.det_tracks_model, skin=skin)
     win.det_tracks_view.clicked.connect(
-        lambda idx: win._play_from_table(win.det_tracks_model, idx, win._detail_title)
+        lambda idx: None if win.det_tracks_view.was_artist_click() else win._play_from_table(win.det_tracks_model, idx, win._detail_title)
     )
+    win.det_tracks_view.artist_clicked.connect(win._navigate_to_artist)
     attach_track_context_menu(win, win.det_tracks_view, win.det_tracks_model)
-    det_lay.addWidget(win.det_tracks_view, 1)
+    win.det_content_stack.addWidget(win.det_tracks_view)
+
+    def _build_release_grid_page(empty_key: str, click_slot) -> tuple[QWidget, CardListModel, CardItemDelegate, QListView, QLabel]:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        model = CardListModel(win.covers, parent=win)
+        delegate = CardItemDelegate(skin, win)
+        view = QListView()
+        view.setViewMode(QListView.ViewMode.IconMode)
+        view.setResizeMode(QListView.ResizeMode.Adjust)
+        view.setMovement(QListView.Movement.Static)
+        view.setWrapping(True)
+        view.setUniformItemSizes(True)
+        view.setSpacing(8)
+        view.setMouseTracking(True)
+        view.setModel(model)
+        view.setItemDelegate(delegate)
+        view.clicked.connect(click_slot)
+        lay.addWidget(view, 1)
+        empty_lbl = QLabel(tr(empty_key))
+        empty_lbl.setObjectName("EmptyStateLabel")
+        empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_lbl.setVisible(False)
+        lay.addWidget(empty_lbl, 0, Qt.AlignmentFlag.AlignCenter)
+        return page, model, delegate, view, empty_lbl
+
+    (
+        win.det_albums_page,
+        win.det_albums_model,
+        win.det_albums_delegate,
+        win.det_albums_view,
+        win.det_albums_empty_lbl,
+    ) = _build_release_grid_page("detail.no_albums", win._on_detail_album_clicked)
+    win.det_content_stack.addWidget(win.det_albums_page)
+
+    (
+        win.det_singles_page,
+        win.det_singles_model,
+        win.det_singles_delegate,
+        win.det_singles_view,
+        win.det_singles_empty_lbl,
+    ) = _build_release_grid_page("detail.no_singles", win._on_detail_single_clicked)
+    win.det_content_stack.addWidget(win.det_singles_page)
+
+    det_lay.addWidget(win.det_content_stack, 1)
     win.stack.addWidget(win.detail_page)
 
 

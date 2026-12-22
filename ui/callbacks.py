@@ -14,6 +14,8 @@ if TYPE_CHECKING:
         TrackMetadata,
     )
 
+from i18n import tr
+
 EQ_BAND_LABELS: tuple[str, ...] = ("60", "170", "310", "600", "1K", "3K", "6K", "12K", "14K", "16K")
 
 EQ_PRESETS: dict[str, tuple[float, ...]] = {
@@ -23,8 +25,8 @@ EQ_PRESETS: dict[str, tuple[float, ...]] = {
     "VOCAL": (-1.5, -1.0, 0.5, 2.5, 4.0, 3.5, 2.0, 0.5, 0.0, -0.5),
 }
 
-MOOD_PLACEHOLDER: str = "Pide una vibra (rock 90s, synthwave, chill)..."
-SEARCH_PLACEHOLDER: str = "¿Qué quieres reproducir? (Enter para buscar)"
+MOOD_PLACEHOLDER: str = tr("dj.mood_placeholder")
+SEARCH_PLACEHOLDER: str = tr("topbar.search_placeholder")
 
 
 @dataclass(slots=True)

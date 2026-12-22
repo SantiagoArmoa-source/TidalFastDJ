@@ -273,6 +273,7 @@ class TrackTableModel(QAbstractTableModel):
         "table.col_quality",
         "table.col_duration",
     )
+    ArtistsRole: int = Qt.ItemDataRole.UserRole + 10
 
     def __init__(self, skin: Skin, parent: Optional[Any] = None) -> None:
         super().__init__(parent)
@@ -325,6 +326,17 @@ class TrackTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.DisplayRole:
             return (f"{row + 1:02d}", track.title, track.artist, "HR" if is_hr else "CD", track.duration_formatted)[col] if col < 5 else None
+        if role == self.ArtistsRole and col == 2:
+            raw_artists = getattr(track, "artists", None) or ()
+            if raw_artists:
+                return tuple(raw_artists)
+            parts = [p.strip() for p in str(track.artist or "").split(", ") if p.strip()]
+            if len(parts) > 1:
+                return tuple((None, p) for p in parts)
+            if parts:
+                aid = getattr(track, "artist_id", None)
+                return ((int(aid) if aid else None, parts[0]),)
+            return ()
         if role == Qt.ItemDataRole.TextAlignmentRole:
             if col in (0, 4):
                 return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)

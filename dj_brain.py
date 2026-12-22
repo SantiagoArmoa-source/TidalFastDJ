@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from config import LazyModule, normalize_gemini_model, settings
 from dj_memory import DJMemory, get_current_time_slot
+from i18n import tr
 
 genai = LazyModule("google.genai")
 types = LazyModule("google.genai.types")
@@ -184,7 +185,7 @@ def fetch_gemini_models(api_key: str) -> list[str]:
     """Consulta la API de Gemini (`models.list`, sin cuota RPD) y devuelve modelos de texto priorizados."""
     clean_key = (api_key or "").strip()
     if not clean_key or clean_key == "your_gemini_api_key_here":
-        raise BrainConfigError("GEMINI_API_KEY no configurada.")
+        raise BrainConfigError(tr("brain.missing_gemini_short"))
 
     use_vertexai = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in ("true", "1")
     client = genai.Client(
@@ -685,9 +686,7 @@ class DJBrain:
     ) -> None:
         resolved_key = (api_key or settings.gemini_api_key).strip()
         if not resolved_key or resolved_key == "your_gemini_api_key_here":
-            raise BrainConfigError(
-                "Falta GEMINI_API_KEY en .env. Configura tu clave de Google Gemini para usar el DJ AI."
-            )
+            raise BrainConfigError(tr("brain.missing_gemini_key"))
 
         self.memory = memory
         use_vertexai = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in ("true", "1")

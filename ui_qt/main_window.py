@@ -6,7 +6,7 @@ from collections import deque
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QCursor, QIcon, QImage, QKeyEvent, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QCursor, QIcon, QImage, QKeyEvent, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,12 +29,13 @@ from PySide6.QtWidgets import (
 )
 
 from config import APP_VERSION
+from dj_memory import primary_artist_name
 from i18n import (
     localize_quality_option,
     set_language as i18n_set_language,
     tr,
 )
-from skin_manager import Skin, SkinManager
+from skin_manager import Skin, SkinManager, _hex_to_rgb
 from tidal_engine import (
     AUDIO_QUALITY_OPTIONS,
     AlbumSummary,
@@ -48,6 +49,8 @@ from tidal_engine import (
 from ui.callbacks import DesktopCallbacks, _clip, _format_mmss
 from ui_qt.browser_views_qt import (
     AdaptiveCardListView as _AdaptiveCardListView,
+    ClickableArtistLabel,
+    TrackTableView,
     add_track_section as _add_browser_track_section,
     build_collection_page,
     build_detail_page,
@@ -203,6 +206,8 @@ class _RootFrame(QFrame):
             try:
                 p.setClipRect(content_rect)
                 p.drawPixmap(target.topLeft(), pix)
+                r, g, b = _hex_to_rgb(self._skins.active_skin.window_bg)
+                p.fillRect(content_rect, QColor(r, g, b, 115))
             finally:
                 p.end()
 
@@ -212,7 +217,7 @@ class UIBridge(QObject):
 
     sig_dj_state = Signal(str, str)
     sig_script = Signal(str)
-    sig_track_info = Signal(str, str, str, str)
+    sig_track_info = Signal(str, str, str, str, object, object)
     sig_cover_url = Signal(object)
     sig_cover_bytes = Signal(object)
     sig_block_playlist = Signal(object, int, str)
@@ -224,7 +229,7 @@ class UIBridge(QObject):
     sig_speak_busy = Signal(bool)
     sig_sidebar_playlists = Signal(object)
     sig_home_sections = Signal(object)
-    sig_show_track_collection = Signal(str, str, object, object, str)
+    sig_show_track_collection = Signal(str, str, object, object, str, object, object, object)
     sig_show_cards_collection = Signal(str, str, object)
     sig_show_search_results = Signal(str, object)
     sig_center_message = Signal(str)
@@ -319,12 +324,27 @@ class TidalFastQtWindow(QMainWindow):
 
         self._home_sections: list[HomeSection] = []
         self._detail_tracks: list[TrackMetadata] = []
+        self._detail_albums: list[AlbumSummary] = []
+        self._detail_singles: list[AlbumSummary] = []
         self._detail_title: str = ""
         self._detail_subtitle: str = ""
+        self._detail_subtitle_key: Optional[str] = None
+        self._detail_subtitle_kwargs: dict[str, Any] = {}
+        self._detail_subtitle_suffix: str = ""
+        self._detail_artist_mode: bool = False
+        self._detail_artist_id: Optional[int] = None
+        self._detail_artist_name: str = ""
+        self._detail_active_tab: str = "tracks"
         self._collection_cards_state: Optional[tuple[str, str, list[Any]]] = None
         self._collection_tracks_title: str = ""
+        self._collection_title_key: Optional[str] = None
+        self._collection_count: int = 0
+        self._center_message_key: Optional[str] = None
         self._search_result_state: Optional[tuple[str, SearchCatalogResult]] = None
         self._has_custom_track: bool = False
+        self._current_track_artist: str = ""
+        self._current_track_artist_id: Optional[int] = None
+        self._current_track_artists: tuple[tuple[Optional[int], str], ...] = ()
         self._is_resizing: bool = False
         self._resize_debounce_timer = QTimer(self)
         self._resize_debounce_timer.setSingleShot(True)
@@ -412,9 +432,24 @@ class TidalFastQtWindow(QMainWindow):
     set_lyrics_status = _make_bridge_emitter("sig_lyrics_status", lambda key, artist, title: (str(key), str(artist or ""), str(title or "")))
     restore_from_tray = _make_bridge_emitter("sig_restore_from_tray")
 
-    def set_track_info(self, artist: str, title: str, quality_label: str, vibe_tag: str = "") -> None:
+    def set_track_info(
+        self,
+        artist: str,
+        title: str,
+        quality_label: str,
+        vibe_tag: str = "",
+        artist_id: Optional[int] = None,
+        artists: Optional[tuple[tuple[Optional[int], str], ...]] = None,
+    ) -> None:
         if not self._closed:
-            self.bridge.sig_track_info.emit(artist, title, quality_label, vibe_tag)
+            self.bridge.sig_track_info.emit(
+                artist,
+                title,
+                quality_label,
+                vibe_tag,
+                artist_id,
+                tuple(artists) if artists else (),
+            )
 
     def set_playback_state(
         self,
@@ -437,9 +472,16 @@ class TidalFastQtWindow(QMainWindow):
         *,
         cover_url: Optional[str] = None,
         nav_mode: str = "detail",
+        albums: Optional[list[AlbumSummary]] = None,
+        singles: Optional[list[AlbumSummary]] = None,
+        artist_id: Optional[int] = None,
     ) -> None:
         if not self._closed:
-            self.bridge.sig_show_track_collection.emit(title, subtitle, list(tracks), cover_url, nav_mode)
+            alb_payload = list(albums) if albums is not None else None
+            sng_payload = list(singles) if singles is not None else None
+            self.bridge.sig_show_track_collection.emit(
+                title, subtitle, list(tracks), cover_url, nav_mode, alb_payload, sng_payload, artist_id
+            )
 
     def request_close(self) -> None:
         self._force_quit = True
@@ -719,9 +761,9 @@ class TidalFastQtWindow(QMainWindow):
         bb_meta.setSpacing(2)
         self.bb_title = QLabel("TIDALFAST AI DJ")
         self.bb_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.bb_artist = QLabel(tr("bar.idle_subtitle"))
-        self.bb_artist.setObjectName("MutedLabel")
+        self.bb_artist = ClickableArtistLabel(tr("bar.idle_subtitle"), skin=skin)
         self.bb_artist.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.bb_artist.artist_clicked.connect(self._on_now_playing_artist_clicked)
         qual_row = QHBoxLayout()
         qual_row.setSpacing(6)
         self.bb_quality = QLabel("HI-RES")
@@ -1220,6 +1262,66 @@ class TidalFastQtWindow(QMainWindow):
         self._on_center_message(tr("detail.loading_artist", artist=artist.name))
         self.cb.on_open_artist(artist)
 
+    def _navigate_to_artist(self, artist_id: Optional[int], artist_name: str) -> None:
+        clean_name = primary_artist_name(artist_name or "") or (artist_name or "").strip()
+        aid = int(artist_id) if artist_id else 0
+        if aid <= 0 and not clean_name:
+            return
+        # Evita recargas redundantes si ya estamos viendo el perfil de este mismo artista
+        if self._active_nav == "detail" and self._detail_artist_mode:
+            if aid > 0 and self._detail_artist_id == aid:
+                return
+            if aid <= 0 and clean_name and self._detail_artist_name.casefold() == clean_name.casefold():
+                return
+        if self._mode == "mini":
+            self._toggle_full_mini(notify=True)
+        self._open_artist(ArtistSummary(artist_id=aid, name=clean_name or str(aid)))
+
+    def _on_now_playing_artist_clicked(
+        self,
+        artist_id: Optional[int] = None,
+        artist_name: str = "",
+    ) -> None:
+        if not self._has_custom_track or not (self._current_track_artist or artist_name):
+            return
+        if artist_name or artist_id:
+            self._navigate_to_artist(artist_id, artist_name or self._current_track_artist)
+            return
+        self._navigate_to_artist(self._current_track_artist_id, self._current_track_artist)
+
+    def _refresh_detail_tabs(self) -> None:
+        set_widget_active(self.det_tab_top_tracks_btn, self._detail_active_tab == "tracks")
+        set_widget_active(self.det_tab_albums_btn, self._detail_active_tab == "albums")
+        set_widget_active(self.det_tab_singles_btn, self._detail_active_tab == "singles")
+        self.det_tab_top_tracks_btn.setText(tr("detail.tab_top_tracks"))
+        if self._detail_albums:
+            self.det_tab_albums_btn.setText(tr("detail.tab_albums_count", count=len(self._detail_albums)))
+        else:
+            self.det_tab_albums_btn.setText(tr("detail.tab_albums"))
+        if self._detail_singles:
+            self.det_tab_singles_btn.setText(tr("detail.tab_singles_count", count=len(self._detail_singles)))
+        else:
+            self.det_tab_singles_btn.setText(tr("detail.tab_singles"))
+
+    def _switch_detail_tab(self, tab_id: str) -> None:
+        if tab_id == "albums":
+            self._detail_active_tab = "albums"
+            page_idx = 1
+        elif tab_id == "singles":
+            self._detail_active_tab = "singles"
+            page_idx = 2
+        else:
+            self._detail_active_tab = "tracks"
+            page_idx = 0
+        self._refresh_detail_tabs()
+        self.det_content_stack.setCurrentIndex(page_idx)
+
+    def _on_detail_album_clicked(self, index: QModelIndex) -> None:
+        self._on_card_clicked(self.det_albums_model, index)
+
+    def _on_detail_single_clicked(self, index: QModelIndex) -> None:
+        self._on_card_clicked(self.det_singles_model, index)
+
     def _refresh_collection_tabs(self) -> None:
         for cid, btn in self.collection_tab_buttons.items():
             set_widget_active(btn, cid == self._collection_tab)
@@ -1267,8 +1369,22 @@ class TidalFastQtWindow(QMainWindow):
         self.dj_console._has_custom_script = True
         self.dj_console.script_box.setText(f": {script}")
 
-    def _on_track_info(self, artist: str, title: str, quality_label: str, vibe_tag: str) -> None:
+    def _on_track_info(
+        self,
+        artist: str,
+        title: str,
+        quality_label: str,
+        vibe_tag: str,
+        artist_id: object = None,
+        artists: object = None,
+    ) -> None:
         self._has_custom_track = True
+        self._current_track_artist = (artist or "").strip()
+        try:
+            self._current_track_artist_id = int(artist_id) if artist_id else None
+        except (TypeError, ValueError):
+            self._current_track_artist_id = None
+        self._current_track_artists = tuple(artists) if isinstance(artists, (tuple, list)) else ()
         self.dj_console.set_track_text(artist, title)
         if vibe_tag:
             self.dj_console._has_custom_tag = True
@@ -1276,6 +1392,15 @@ class TidalFastQtWindow(QMainWindow):
         self.dj_console.lbl_quality.setText(quality_label[:16])
         self.bb_title.setText(_clip(title, 48))
         self.bb_artist.setText(_clip(artist, 48))
+        self.bb_artist.set_artists(
+            self._current_track_artist,
+            self._current_track_artists,
+            fallback_artist_id=self._current_track_artist_id,
+        )
+        can_click = bool(self._current_track_artist or self._current_track_artist_id or self._current_track_artists)
+        self.bb_artist.set_clickable(can_click)
+        if can_click:
+            self.bb_artist.setToolTip(tr("bar.artist_tooltip"))
         self.bb_quality.setText(quality_label)
         self._update_shade_label()
 
@@ -1419,11 +1544,24 @@ class TidalFastQtWindow(QMainWindow):
                 self._render_home_view()
 
     def _on_show_track_collection(
-        self, title: str, subtitle: str, tracks: object, cover_url: object, nav_mode: str
+        self,
+        title: str,
+        subtitle: str,
+        tracks: object,
+        cover_url: object,
+        nav_mode: str,
+        albums: object = None,
+        singles: object = None,
+        artist_id: object = None,
     ) -> None:
         trk_list = list(tracks) if isinstance(tracks, list) else []
         if nav_mode == "collection":
             self._collection_tracks_title = title
+            self._collection_title_key = self._match_i18n_key(
+                title,
+                ("collection.favorites_title", "collection.playlists_title", "collection.albums_title", "collection.mixes_title"),
+            )
+            self._collection_count = len(trk_list)
             self._show_center_view("collection")
             self._refresh_collection_tabs()
             self.col_title_lbl.setText(f"{title} ({len(trk_list)})")
@@ -1431,14 +1569,52 @@ class TidalFastQtWindow(QMainWindow):
             self.col_inner_stack.setCurrentIndex(1)
             return
 
+        is_artist_mode = (albums is not None) or (singles is not None) or (artist_id is not None)
+        alb_list = list(albums) if isinstance(albums, list) else []
+        sng_list = list(singles) if isinstance(singles, list) else []
         self._detail_tracks = trk_list
+        self._detail_albums = alb_list if is_artist_mode else []
+        self._detail_singles = sng_list if is_artist_mode else []
         self._detail_title = title
         self._detail_subtitle = subtitle
+        sub_key, sub_kwargs, sub_suffix = self._parse_detail_subtitle_spec(subtitle, is_artist_mode)
+        self._detail_subtitle_key = sub_key
+        self._detail_subtitle_kwargs = sub_kwargs
+        self._detail_subtitle_suffix = sub_suffix
+        self._detail_artist_mode = is_artist_mode
+        try:
+            self._detail_artist_id = int(artist_id) if artist_id else None
+        except (TypeError, ValueError):
+            self._detail_artist_id = None
+        self._detail_artist_name = primary_artist_name(title) or title.strip() if is_artist_mode else ""
+        self._detail_active_tab = "tracks"
+
         self._show_center_view("detail")
+        self.det_content_stack.setCurrentIndex(0)
         self.det_title_lbl.setText(title)
         self.det_sub_lbl.setText(tr("detail.tracks_count", subtitle=subtitle, count=len(trk_list)))
         self.det_tracks_model.set_tracks(trk_list)
         self.det_play_all_btn.setVisible(bool(trk_list))
+
+        self.det_tab_top_tracks_btn.setVisible(is_artist_mode)
+        self.det_tab_albums_btn.setVisible(is_artist_mode)
+        self.det_tab_singles_btn.setVisible(is_artist_mode)
+        if is_artist_mode:
+            self.det_albums_model.set_items("albums", alb_list)
+            self.det_albums_view.setVisible(bool(alb_list))
+            self.det_albums_empty_lbl.setVisible(not alb_list)
+            self.det_singles_model.set_items("albums", sng_list)
+            self.det_singles_view.setVisible(bool(sng_list))
+            self.det_singles_empty_lbl.setVisible(not sng_list)
+            self._refresh_detail_tabs()
+        else:
+            self.det_albums_model.set_items("albums", [])
+            self.det_albums_view.setVisible(True)
+            self.det_albums_empty_lbl.setVisible(False)
+            self.det_singles_model.set_items("albums", [])
+            self.det_singles_view.setVisible(True)
+            self.det_singles_empty_lbl.setVisible(False)
+
         self.det_cover.setPixmap(QPixmap())
         self.det_cover.setText("♪")
         url = cover_url if isinstance(cover_url, str) and cover_url else (trk_list[0].cover_url if trk_list else None)
@@ -1449,9 +1625,46 @@ class TidalFastQtWindow(QMainWindow):
         self.det_cover.setText("")
         self.det_cover.setPixmap(_scale_cover(pix, 96))
 
+    @staticmethod
+    def _match_i18n_key(text: str, candidate_keys: tuple[str, ...]) -> Optional[str]:
+        raw = str(text or "")
+        for key in candidate_keys:
+            if raw == tr(key, lang="es") or raw == tr(key, lang="en"):
+                return key
+        return None
+
+    @classmethod
+    def _parse_detail_subtitle_spec(
+        cls,
+        subtitle: str,
+        is_artist_mode: bool,
+    ) -> tuple[Optional[str], dict[str, Any], str]:
+        if is_artist_mode:
+            return "detail.artist_sub", {}, ""
+        matched = cls._match_i18n_key(subtitle, ("detail.artist_sub", "detail.playlist_sub", "detail.mix_sub"))
+        if matched is not None:
+            return matched, {}, ""
+        raw = str(subtitle or "")
+        for lang_code in ("es", "en"):
+            template = tr("detail.album_sub", lang=lang_code)
+            prefix = template.split("{artist}", 1)[0]
+            if prefix and raw.startswith(prefix):
+                rest = raw[len(prefix) :]
+                if " · " in rest:
+                    artist_part, suffix = rest.rsplit(" · ", 1)
+                    if suffix.isdigit():
+                        return "detail.album_sub", {"artist": artist_part}, f" · {suffix}"
+                return "detail.album_sub", {"artist": rest}, ""
+        return None, {}, ""
+
     def _on_show_cards_collection(self, title: str, kind: str, items: object) -> None:
         item_list = list(items) if isinstance(items, list) else []
         self._collection_cards_state = (title, kind, item_list)
+        self._collection_title_key = self._match_i18n_key(
+            title,
+            ("collection.favorites_title", "collection.playlists_title", "collection.albums_title", "collection.mixes_title"),
+        )
+        self._collection_count = len(item_list)
         self._show_center_view("collection")
         self._refresh_collection_tabs()
         self.col_title_lbl.setText(f"{title} ({len(item_list)})")
@@ -1465,6 +1678,17 @@ class TidalFastQtWindow(QMainWindow):
             self._render_search_view(query, result)
 
     def _on_center_message(self, message: str) -> None:
+        self._center_message_key = self._match_i18n_key(
+            message,
+            (
+                "home.connecting",
+                "home.loading",
+                "explore.hint",
+                "collection.loading",
+                "collection.loading_short",
+                "status.waiting_tidal",
+            ),
+        )
         self.msg_label.setText(message)
         self.stack.setCurrentIndex(5)
 
@@ -1954,20 +2178,37 @@ class TidalFastQtWindow(QMainWindow):
         for cid, key in self._collection_tab_keys.items():
             if cid in self.collection_tab_buttons:
                 self.collection_tab_buttons[cid].setText(tr(key))
-        if self._collection_cards_state is None and not self._collection_tracks_title:
+        if self._collection_title_key is not None:
+            self.col_title_lbl.setText(f"{tr(self._collection_title_key)} ({self._collection_count})")
+        elif self._collection_cards_state is None and not self._collection_tracks_title:
             self.col_title_lbl.setText(tr("collection.title"))
         self.col_cards_model.retranslate_ui()
         self.col_tracks_model.retranslate_ui()
 
+        if self._center_message_key is not None:
+            self.msg_label.setText(tr(self._center_message_key))
+
         if not self._detail_title:
             self.det_title_lbl.setText(tr("detail.title_default"))
+        elif self._detail_subtitle_key is not None:
+            self._detail_subtitle = (
+                tr(self._detail_subtitle_key, **self._detail_subtitle_kwargs) + self._detail_subtitle_suffix
+            )
+            self.det_sub_lbl.setText(tr("detail.tracks_count", subtitle=self._detail_subtitle, count=len(self._detail_tracks)))
         elif self._detail_subtitle:
             self.det_sub_lbl.setText(tr("detail.tracks_count", subtitle=self._detail_subtitle, count=len(self._detail_tracks)))
         self.det_play_all_btn.setText(tr("detail.play_all"))
+        self.det_albums_empty_lbl.setText(tr("detail.no_albums"))
+        self.det_singles_empty_lbl.setText(tr("detail.no_singles"))
+        self._refresh_detail_tabs()
         self.det_tracks_model.retranslate_ui()
+        self.det_albums_model.retranslate_ui()
+        self.det_singles_model.retranslate_ui()
 
         if not self._has_custom_track:
             self.bb_artist.setText(tr("bar.idle_subtitle"))
+        elif self.bb_artist.is_clickable():
+            self.bb_artist.setToolTip(tr("bar.artist_tooltip"))
         self.bb_out_btn.setText(tr("bar.wasapi_excl_short") if self._wasapi_exclusive else tr("bar.wasapi_short"))
         self.dj_console.dj_out_btn.setText(tr("bar.wasapi_excl_short") if self._wasapi_exclusive else tr("bar.out_short"))
 
@@ -2020,15 +2261,23 @@ class TidalFastQtWindow(QMainWindow):
             self.bb_seek_slider,
             self.bb_mus_slider,
             self.bb_dj_slider,
+            self.bb_artist,
             self.sb_delegate,
             self.col_cards_delegate,
             self.col_tracks_model,
+            self.col_tracks_view,
             self.det_tracks_model,
+            self.det_tracks_view,
+            self.det_albums_delegate,
+            self.det_singles_delegate,
             self.dj_console,
             self.lyrics_panel,
             self.settings_view,
         ):
             target.set_skin(skin)
+        for container in (self.home_container, self.explore_container):
+            for tv in container.findChildren(TrackTableView):
+                tv.set_skin(skin)
 
         _enable_styled_bg(
             self.shade_frame,

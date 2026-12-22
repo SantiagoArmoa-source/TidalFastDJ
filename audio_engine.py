@@ -85,27 +85,14 @@ def _build_missing_mpv_message(original_error: Exception) -> str:
     """Genera instrucciones claras para instalar `libmpv-2.dll` en Windows."""
     if platform.system() == "Windows":
         arch = platform.architecture()[0]
-        return (
-            "\n"
-            "========================================================================\n"
-            "  ERROR: No se encontró 'libmpv-2.dll' para python-mpv en Windows\n"
-            "========================================================================\n"
-            f"  Detalle técnico: {original_error}\n\n"
-            "  Cómo solucionarlo:\n"
-            "  1. Descarga el paquete 'libmpv' (build x86_64 si tu Python es 64-bit)\n"
-            "     desde: https://sourceforge.net/projects/mpv-player-windows/files/libmpv/\n"
-            f"     (Tu intérprete Python actual es: {arch})\n"
-            "  2. Extrae el archivo 'libmpv-2.dll' del .7z descargado.\n"
-            "  3. Coloca 'libmpv-2.dll' en cualquiera de estas rutas:\n"
-            f"     - Raíz del proyecto: {BASE_DIR / 'libmpv-2.dll'}\n"
-            f"     - Carpeta libs:      {LIBS_DIR / 'libmpv-2.dll'}\n"
-            "     (También puede estar en cualquier carpeta incluida en el PATH de Windows).\n"
-            "========================================================================\n"
+        return tr(
+            "audio.missing_mpv_win",
+            error=original_error,
+            arch=arch,
+            base_dll=BASE_DIR / "libmpv-2.dll",
+            libs_dll=LIBS_DIR / "libmpv-2.dll",
         )
-    return (
-        f"No se pudo cargar libmpv ({original_error}). "
-        "Instala la librería del sistema (por ejemplo: `sudo apt install libmpv2` o `brew install mpv`)."
-    )
+    return tr("audio.missing_mpv_other", error=original_error)
 
 
 def _import_mpv() -> Any:

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from audio_engine import AudioEngine, MpvLibraryNotFoundError
 from config import BASE_DIR, normalize_gemini_model, refresh_settings, save_env_setting, settings
 from dj_brain import BrainConfigError, DJBrain
-from dj_memory import DJMemory
+from dj_memory import DJMemory, primary_artist_name
 from dj_session import CuratedBlock, DJSession
 from i18n import set_language as i18n_set_language, tr
 from integrations import IntegrationsManager
@@ -418,7 +418,14 @@ class TidalFastQtApp:
     def _on_session_track(self, stream_info: StreamInfo, _index: int, _total: int) -> None:
         meta = stream_info.metadata
         tag = self.session.current_block.vibe_tag if (self.session and self.session.current_block) else "LIVE"
-        self.ui.set_track_info(meta.artist, meta.title, _format_quality_badge(stream_info), tag)
+        self.ui.set_track_info(
+            meta.artist,
+            meta.title,
+            _format_quality_badge(stream_info),
+            tag,
+            artist_id=meta.artist_id,
+            artists=meta.artists,
+        )
         self.ui.set_cover_url(meta.cover_url)
         self._notify_track_started(meta)
 
@@ -549,7 +556,7 @@ class TidalFastQtApp:
             try:
                 self.voice.test_voice()
             except Exception as exc:
-                self.ui.set_dj_state("error", f"Error Test Voz: {exc}")
+                self.ui.set_dj_state("error", tr("status.err_test_voice", error=exc))
             finally:
                 self.ui.set_speak_busy(False)
 
@@ -1222,12 +1229,35 @@ class TidalFastQtApp:
 
         def _task() -> None:
             try:
-                tracks = tidal.get_artist_top_tracks(artist.artist_id, limit=25)
+                target = artist
+                if not target.artist_id or int(target.artist_id) <= 0:
+                    lookup_name = primary_artist_name(target.name) or target.name
+                    resolved = tidal.resolve_artist_by_name(lookup_name)
+                    if resolved is None:
+                        self.ui.show_center_message(tr("detail.artist_not_found", artist=lookup_name))
+                        return
+                    target = resolved
+
+                tracks = tidal.get_artist_top_tracks(target.artist_id, limit=25)
+                try:
+                    albums = tidal.get_artist_albums(target.artist_id)
+                except Exception as alb_exc:
+                    logger.debug("Error cargando álbumes de %s: %s", target.name, alb_exc)
+                    albums = []
+                album_ids = {a.album_id for a in albums if a.album_id}
+                try:
+                    singles = tidal.get_artist_ep_singles(target.artist_id, exclude_album_ids=album_ids)
+                except Exception as sng_exc:
+                    logger.debug("Error cargando singles/EPs de %s: %s", target.name, sng_exc)
+                    singles = []
                 self.ui.show_track_collection_view(
-                    artist.name,
+                    target.name,
                     tr("detail.artist_sub"),
                     tracks,
-                    cover_url=artist.cover_url,
+                    cover_url=target.cover_url,
+                    albums=albums,
+                    singles=singles,
+                    artist_id=target.artist_id,
                 )
             except Exception as exc:
                 self.ui.show_center_message(tr("status.err_artist", error=exc))
@@ -1255,11 +1285,18 @@ class TidalFastQtApp:
                 else:
                     info = tidal.get_track_stream(track.track_id)
                     self.audio.play_music(info.url, is_dash=info.is_dash, manifest_xml=info.manifest_xml)
-                    self.ui.set_track_info(info.metadata.artist, info.metadata.title, _format_quality_badge(info), "PLAYER")
+                    self.ui.set_track_info(
+                        info.metadata.artist,
+                        info.metadata.title,
+                        _format_quality_badge(info),
+                        "PLAYER",
+                        artist_id=info.metadata.artist_id,
+                        artists=info.metadata.artists,
+                    )
                     self.ui.set_cover_url(info.metadata.cover_url)
                     self._notify_track_started(info.metadata)
             except Exception as exc:
-                self.ui.set_dj_state("error", f"Error stream: {exc}")
+                self.ui.set_dj_state("error", tr("status.err_stream", error=exc))
 
         self._pool.submit(_play)
 
@@ -1454,7 +1491,7 @@ def main() -> int:
         return 1
     except Exception as exc:
         logger.exception("Error inesperado iniciando TidalFastQtApp")
-        QMessageBox.critical(None, "TidalFast AI DJ - Error de inicio", str(exc))
+        QMessageBox.critical(None, tr("app.startup_error_title"), str(exc))
         return 1
 
     return app.exec()

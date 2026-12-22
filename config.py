@@ -61,7 +61,7 @@ else:
 
 LIBS_DIR: Path = BASE_DIR / "libs"
 ENV_FILE: Path = BASE_DIR / ".env"
-APP_VERSION: str = "1.0.3"
+APP_VERSION: str = "1.0.4"
 logger = logging.getLogger(__name__)
 _ENV_LOCK = threading.Lock()
 _WRITE_LOCK_STRIPES: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))

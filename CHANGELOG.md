@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.4] - 2026-12-22
+
+### Novedades y Mejoras
+- **Readable Tracklist Over Custom Backgrounds:** Skin-tinted dark scrim (~45% alpha) over custom backgrounds and native Qt `#AARRGGBB` translucent table rows with crisp hover/selection contrast.
+- **Paginated & Separated Artist Discography:** Removed the 30-release cap via pagination (100/page, 300 ceiling with safe `offset` fallback) and split Artist Detail into 3 tabs (`Top Tracks | Albums | Singles & EPs`) with counts, clickable cards, and stack reset.
+- **Per-Artist Clickable Navigation (Multi-Artist Tracks):** Individual clickable collaborator segments in both the tracklist `Artist` column and the bottom Now Playing bar without triggering accidental playback.
+- **Full ES/EN `i18n` Parity & Live `retranslate_ui()`:** Display-only localization for DJ Memory curation pillars and cooldown reasons (keeping stored DB/JSON keys intact), removal of hardcoded Spanish UI strings across session/engine/brain/audio modules, and live `retranslate_ui()` updates for detail subtitles, collection headers, center status messages, and DJ Memory labels.
+
 ## [v1.0.3] - 2026-12-20
 
 ### Novedades y Mejoras

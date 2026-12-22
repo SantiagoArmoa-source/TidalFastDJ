@@ -28,6 +28,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "es": {
         # App / Ventana / Barra superior
         "app.title": "TidalFast AI DJ",
+        "app.startup_error_title": "TidalFast AI DJ - Error de inicio",
         "topbar.search_placeholder": "¿Qué quieres reproducir? (Enter para buscar)",
         "topbar.back_tooltip": "Volver atrás",
         "topbar.mode_mini": "MINI",
@@ -55,6 +56,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sidebar.playlist_fallback": "Playlist",
         # Barra inferior y transporte
         "bar.idle_subtitle": "En espera · Explora o pulsa INICIAR DJ",
+        "bar.artist_tooltip": "Ver perfil del artista",
         "bar.start_dj": "★ INICIAR DJ",
         "bar.change_vibe": "★ CAMBIAR VIBRA",
         "bar.dj_on": "DJ:ON",
@@ -118,10 +120,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "detail.playlist_sub": "Playlist de TIDAL",
         "detail.mix_sub": "Radio / Mix personalizado",
         "detail.artist_sub": "Artista · Top canciones",
+        "detail.tab_top_tracks": "Top canciones",
+        "detail.tab_albums": "Álbumes",
+        "detail.tab_albums_count": "Álbumes ({count})",
+        "detail.no_albums": "No se encontraron álbumes para este artista.",
+        "detail.tab_singles": "Singles y EPs",
+        "detail.tab_singles_count": "Singles y EPs ({count})",
+        "detail.no_singles": "No se encontraron singles ni EPs para este artista.",
+        "detail.artist_not_found": "No se encontró el perfil de {artist}.",
         # Tablas y tarjetas
         "table.col_index": "#",
         "table.col_title": "Título",
         "table.col_artist": "Artista",
+        "table.artist_tooltip": "Abrir perfil de {artist}",
         "table.col_quality": "Calidad",
         "table.col_duration": "Duración",
         "card.mix_fallback": "Mix personalizado",
@@ -415,6 +426,112 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status.err_mix": "Error abriendo mix: {error}",
         "status.err_artist": "Error abriendo artista: {error}",
         "status.err_connect": "No se pudo conectar con TIDAL:\n{error}",
+        "status.err_test_voice": "Error Test Voz: {error}",
+        "status.err_stream": "Error stream: {error}",
+        # Pilares de curación (solo display; claves internas intactas)
+        "pillar.rotacion_y_afines": "Rotación y afines",
+        "pillar.descubrimiento_radar": "Radar de descubrimiento",
+        "pillar.joyas_olvidadas": "Joyas olvidadas",
+        "pillar.sesion_inmersiva": "Sesión inmersiva",
+        "pillar.lado_b_favoritos": "Lados B favoritos",
+        "pillar.giro_inesperado": "Giro inesperado",
+        "pillar.energia_y_pulso": "Energía y pulso",
+        "pillar.atmosfera_chill": "Atmósfera chill",
+        "pillar.pedido_usuario": "Pedido del usuario",
+        "pillar.vibe_fijada": "Vibra fijada",
+        # Motivos de cooldown (solo display; claves internas intactas)
+        "cooldown_reason.played": "Reproducida",
+        "cooldown_reason.skipped": "Saltada",
+        "cooldown_reason.recent_48h": "Reciente (48h)",
+        "cooldown_reason.recent_50_window": "Reciente (últimas 50)",
+        # Mensajes de estado de sesión DJ
+        "session.missing_gemini_auto_dj": "Falta GEMINI_API_KEY en .env para activar AUTO DJ",
+        "session.missing_gemini_explore": "Configura GEMINI_API_KEY en .env o usa 🔍 EXP sin DJ",
+        "session.missing_gemini_prompt": "Configura GEMINI_API_KEY en .env para pedidos por texto",
+        "session.missing_gemini_voice": "Falta GEMINI_API_KEY en .env para la voz del DJ",
+        "session.pure_player_mode": "Modo Reproductor Puro (sin DJ AI)",
+        "session.auto_dj_enabled": "AUTO DJ activado",
+        "session.vibe_locked": "Vibe FIJADA (LOCK activo)",
+        "session.vibe_unlocked": "Vibe libre (LOCK desactivado)",
+        "session.quality_next_track": "Calidad {quality} · Próxima pista",
+        "session.quality_switching": "Cambiando stream a {quality}...",
+        "session.quality_applied": "Calidad {quality} aplicada",
+        "session.quality_apply_next": "Calidad {quality} · Se aplicará en la próxima",
+        "session.stopped": "Sesión detenida · Presiona START DJ",
+        "session.paused": "En pausa",
+        "session.choose_media": "Elige una canción, álbum o playlist para reproducir",
+        "session.now_playing_tag": "Sonando · {tag}",
+        "session.queue_loading": "Cola · Cargando {artist} — {title}...",
+        "session.queue_playing": "En cola · {artist} — {title}",
+        "session.sleep_ended": "Temporizador finalizado · En pausa",
+        "session.like_sync_failed": "♥ +30 XP · {artist} — {title} (sync TIDAL falló)",
+        "session.err_no_active_block": "No hay ningún bloque activo para guardar como playlist.",
+        "session.dislike_skipping": "✖ NOPE (+10 XP) · Saltando {artist}...",
+        "session.default_vibe_title": "Sesión TidalFast",
+        "session.dj_preparing_comment": "{dj} preparando comentario...",
+        "session.dj_on_air": "{dj} al aire...",
+        "session.dj_in_booth": "En cabina · {tag}",
+        "session.voice_error": "Error voz: {error}",
+        "session.loading_track": "Cargando {artist} — {title}...",
+        "session.explore_tag": "EXPLORAR",
+        "session.manual_script_pure": "Modo Reproductor Puro: {source} ({count} temas).",
+        "session.manual_script_dj": "Reproduciendo {source} ({count} temas) · {dj} lista.",
+        "session.tts_warning": "Aviso voz TTS: {error}",
+        "session.err_no_valid_tracks": "No se pudieron resolver canciones válidas en TIDAL para este bloque.",
+        "session.err_no_playable_tracks": "Ninguna pista del bloque devolvió un stream reproducible en TIDAL.",
+        "session.err_remaining_unplayable": "No se pudo reproducir ninguna pista restante del bloque",
+        "session.finalizing_prefetch": "Finalizando mezcla precargada...",
+        "session.dj_curating_block": "{dj} curando bloque ({mode})...",
+        "session.dj_error": "Error DJ: {error}",
+        "session.dj_introducing": "{dj} presentando · {tag}",
+        "session.dj_on_air_tag": "{dj} al aire · {tag}",
+        "session.list_finished": "Fin de la lista · Elige otra en 🔍 EXP o activa AUTO DJ",
+        # Metadatos y secciones fallback de TIDAL
+        "meta.unknown_artist": "Artista desconocido",
+        "meta.unknown_album": "Álbum desconocido",
+        "meta.album_fallback": "Álbum",
+        "meta.artist_fallback": "Artista",
+        "home.mixes_custom": "Mixes y radios personalizadas",
+        "home.albums_love": "Álbumes que te encantarán",
+        "home.tracks_recommended": "Temas recomendados y favoritos",
+        "home.your_playlists": "Tus playlists",
+        # Errores de TIDAL / Gemini / Audio
+        "tidal_err.oauth_start": "Error al iniciar OAuth Device Flow con TIDAL: {error}",
+        "tidal_err.oauth_failed": "La autorización de TIDAL falló o expiró: {error}",
+        "tidal_err.oauth_verify": "No se pudo verificar la sesión tras el login OAuth.",
+        "tidal_err.no_session": "No hay una sesión activa de TIDAL. Llama a `authenticate()` primero.",
+        "tidal_err.session_expired": "La sesión de TIDAL expiró y no pudo renovarse automáticamente.",
+        "tidal_err.fav_albums": "No se pudieron cargar tus álbumes favoritos: {error}",
+        "tidal_err.user_playlists": "No se pudieron cargar tus playlists: {error}",
+        "tidal_err.no_valid_playlist_tracks": "No hay pistas válidas para guardar en la playlist.",
+        "tidal_err.create_playlist": "No se pudo crear la playlist en TIDAL: {error}",
+        "tidal_err.playlist_tracks": "No se pudieron cargar las pistas de la playlist: {error}",
+        "tidal_err.album_tracks": "No se pudieron cargar las pistas del álbum: {error}",
+        "tidal_err.artist_tracks": "No se pudieron cargar temas del artista: {error}",
+        "tidal_err.get_track": "No se pudo obtener la pista ID {track_id}: {error}",
+        "brain.missing_gemini_key": "Falta GEMINI_API_KEY en .env. Configura tu clave de Google Gemini para usar el DJ AI.",
+        "brain.missing_gemini_short": "GEMINI_API_KEY no configurada.",
+        "audio.missing_mpv_win": (
+            "\n"
+            "========================================================================\n"
+            "  ERROR: No se encontró 'libmpv-2.dll' para python-mpv en Windows\n"
+            "========================================================================\n"
+            "  Detalle técnico: {error}\n\n"
+            "  Cómo solucionarlo:\n"
+            "  1. Descarga el paquete 'libmpv' (build x86_64 si tu Python es 64-bit)\n"
+            "     desde: https://sourceforge.net/projects/mpv-player-windows/files/libmpv/\n"
+            "     (Tu intérprete Python actual es: {arch})\n"
+            "  2. Extrae el archivo 'libmpv-2.dll' del .7z descargado.\n"
+            "  3. Coloca 'libmpv-2.dll' en cualquiera de estas rutas:\n"
+            "     - Raíz del proyecto: {base_dll}\n"
+            "     - Carpeta libs:      {libs_dll}\n"
+            "     (También puede estar en cualquier carpeta incluida en el PATH de Windows).\n"
+            "========================================================================\n"
+        ),
+        "audio.missing_mpv_other": (
+            "No se pudo cargar libmpv ({error}). "
+            "Instala la librería del sistema (por ejemplo: `sudo apt install libmpv2` o `brew install mpv`)."
+        ),
         # Franjas horarias
         "slot.manana": "Mañana",
         "slot.tarde": "Tarde",
@@ -433,6 +550,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "en": {
         # App / Window / Top bar
         "app.title": "TidalFast AI DJ",
+        "app.startup_error_title": "TidalFast AI DJ - Startup Error",
         "topbar.search_placeholder": "What do you want to play? (Enter to search)",
         "topbar.back_tooltip": "Go back",
         "topbar.mode_mini": "MINI",
@@ -460,6 +578,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sidebar.playlist_fallback": "Playlist",
         # Bottom bar & transport
         "bar.idle_subtitle": "Standby · Explore or press START DJ",
+        "bar.artist_tooltip": "View artist profile",
         "bar.start_dj": "★ START DJ",
         "bar.change_vibe": "★ CHANGE VIBE",
         "bar.dj_on": "DJ:ON",
@@ -523,10 +642,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "detail.playlist_sub": "TIDAL Playlist",
         "detail.mix_sub": "Custom Radio / Mix",
         "detail.artist_sub": "Artist · Top tracks",
+        "detail.tab_top_tracks": "Top Tracks",
+        "detail.tab_albums": "Albums",
+        "detail.tab_albums_count": "Albums ({count})",
+        "detail.no_albums": "No albums found for this artist.",
+        "detail.tab_singles": "Singles & EPs",
+        "detail.tab_singles_count": "Singles & EPs ({count})",
+        "detail.no_singles": "No singles or EPs found for this artist.",
+        "detail.artist_not_found": "Could not find profile for {artist}.",
         # Tables & cards
         "table.col_index": "#",
         "table.col_title": "Title",
         "table.col_artist": "Artist",
+        "table.artist_tooltip": "Open {artist} profile",
         "table.col_quality": "Quality",
         "table.col_duration": "Duration",
         "card.mix_fallback": "Custom Mix",
@@ -820,6 +948,112 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status.err_mix": "Error opening mix: {error}",
         "status.err_artist": "Error opening artist: {error}",
         "status.err_connect": "Could not connect to TIDAL:\n{error}",
+        "status.err_test_voice": "Voice Test Error: {error}",
+        "status.err_stream": "Stream error: {error}",
+        # Curation pillars (display only; internal keys unchanged)
+        "pillar.rotacion_y_afines": "Rotation & similar",
+        "pillar.descubrimiento_radar": "Discovery radar",
+        "pillar.joyas_olvidadas": "Forgotten gems",
+        "pillar.sesion_inmersiva": "Immersive session",
+        "pillar.lado_b_favoritos": "Favorite B-sides",
+        "pillar.giro_inesperado": "Unexpected turn",
+        "pillar.energia_y_pulso": "Energy & pulse",
+        "pillar.atmosfera_chill": "Chill atmosphere",
+        "pillar.pedido_usuario": "User request",
+        "pillar.vibe_fijada": "Locked vibe",
+        # Cooldown reasons (display only; internal keys unchanged)
+        "cooldown_reason.played": "Played",
+        "cooldown_reason.skipped": "Skipped",
+        "cooldown_reason.recent_48h": "Recent (48h)",
+        "cooldown_reason.recent_50_window": "Recent (last 50)",
+        # DJ session status messages
+        "session.missing_gemini_auto_dj": "Missing GEMINI_API_KEY in .env to enable AUTO DJ",
+        "session.missing_gemini_explore": "Set GEMINI_API_KEY in .env or use 🔍 EXP without DJ",
+        "session.missing_gemini_prompt": "Set GEMINI_API_KEY in .env for text requests",
+        "session.missing_gemini_voice": "Missing GEMINI_API_KEY in .env for DJ voice",
+        "session.pure_player_mode": "Pure Player Mode (no AI DJ)",
+        "session.auto_dj_enabled": "AUTO DJ enabled",
+        "session.vibe_locked": "Vibe LOCKED (LOCK active)",
+        "session.vibe_unlocked": "Free vibe (LOCK disabled)",
+        "session.quality_next_track": "Quality {quality} · Next track",
+        "session.quality_switching": "Switching stream to {quality}...",
+        "session.quality_applied": "Quality {quality} applied",
+        "session.quality_apply_next": "Quality {quality} · Applies on next track",
+        "session.stopped": "Session stopped · Press START DJ",
+        "session.paused": "Paused",
+        "session.choose_media": "Pick a song, album, or playlist to play",
+        "session.now_playing_tag": "Playing · {tag}",
+        "session.queue_loading": "Queue · Loading {artist} — {title}...",
+        "session.queue_playing": "Queued · {artist} — {title}",
+        "session.sleep_ended": "Sleep timer ended · Paused",
+        "session.like_sync_failed": "♥ +30 XP · {artist} — {title} (TIDAL sync failed)",
+        "session.err_no_active_block": "No active block to save as a playlist.",
+        "session.dislike_skipping": "✖ NOPE (+10 XP) · Skipping {artist}...",
+        "session.default_vibe_title": "TidalFast Session",
+        "session.dj_preparing_comment": "{dj} preparing commentary...",
+        "session.dj_on_air": "{dj} on air...",
+        "session.dj_in_booth": "In booth · {tag}",
+        "session.voice_error": "Voice error: {error}",
+        "session.loading_track": "Loading {artist} — {title}...",
+        "session.explore_tag": "EXPLORE",
+        "session.manual_script_pure": "Pure Player Mode: {source} ({count} tracks).",
+        "session.manual_script_dj": "Playing {source} ({count} tracks) · {dj} ready.",
+        "session.tts_warning": "TTS voice warning: {error}",
+        "session.err_no_valid_tracks": "Could not resolve valid TIDAL tracks for this block.",
+        "session.err_no_playable_tracks": "No track in the block returned a playable TIDAL stream.",
+        "session.err_remaining_unplayable": "Could not play any remaining track in the block",
+        "session.finalizing_prefetch": "Finalizing preloaded mix...",
+        "session.dj_curating_block": "{dj} curating block ({mode})...",
+        "session.dj_error": "DJ error: {error}",
+        "session.dj_introducing": "{dj} introducing · {tag}",
+        "session.dj_on_air_tag": "{dj} on air · {tag}",
+        "session.list_finished": "End of list · Pick another in 🔍 EXP or enable AUTO DJ",
+        # TIDAL fallback metadata and home sections
+        "meta.unknown_artist": "Unknown artist",
+        "meta.unknown_album": "Unknown album",
+        "meta.album_fallback": "Album",
+        "meta.artist_fallback": "Artist",
+        "home.mixes_custom": "Custom mixes and radios",
+        "home.albums_love": "Albums you'll love",
+        "home.tracks_recommended": "Recommended tracks & favorites",
+        "home.your_playlists": "Your playlists",
+        # TIDAL / Gemini / Audio errors
+        "tidal_err.oauth_start": "Failed to start TIDAL OAuth Device Flow: {error}",
+        "tidal_err.oauth_failed": "TIDAL authorization failed or expired: {error}",
+        "tidal_err.oauth_verify": "Could not verify session after OAuth login.",
+        "tidal_err.no_session": "No active TIDAL session. Call `authenticate()` first.",
+        "tidal_err.session_expired": "TIDAL session expired and could not be refreshed automatically.",
+        "tidal_err.fav_albums": "Could not load your favorite albums: {error}",
+        "tidal_err.user_playlists": "Could not load your playlists: {error}",
+        "tidal_err.no_valid_playlist_tracks": "No valid tracks to save to the playlist.",
+        "tidal_err.create_playlist": "Could not create playlist on TIDAL: {error}",
+        "tidal_err.playlist_tracks": "Could not load playlist tracks: {error}",
+        "tidal_err.album_tracks": "Could not load album tracks: {error}",
+        "tidal_err.artist_tracks": "Could not load artist top tracks: {error}",
+        "tidal_err.get_track": "Could not fetch track ID {track_id}: {error}",
+        "brain.missing_gemini_key": "Missing GEMINI_API_KEY in .env. Set your Google Gemini key to use the AI DJ.",
+        "brain.missing_gemini_short": "GEMINI_API_KEY is not configured.",
+        "audio.missing_mpv_win": (
+            "\n"
+            "========================================================================\n"
+            "  ERROR: 'libmpv-2.dll' was not found for python-mpv on Windows\n"
+            "========================================================================\n"
+            "  Technical detail: {error}\n\n"
+            "  How to fix:\n"
+            "  1. Download the 'libmpv' package (x86_64 build for 64-bit Python)\n"
+            "     from: https://sourceforge.net/projects/mpv-player-windows/files/libmpv/\n"
+            "     (Your current Python interpreter is: {arch})\n"
+            "  2. Extract 'libmpv-2.dll' from the downloaded .7z archive.\n"
+            "  3. Place 'libmpv-2.dll' in either of these paths:\n"
+            "     - Project root: {base_dll}\n"
+            "     - libs folder:  {libs_dll}\n"
+            "     (It can also reside in any folder included in Windows PATH).\n"
+            "========================================================================\n"
+        ),
+        "audio.missing_mpv_other": (
+            "Could not load libmpv ({error}). "
+            "Install the system library (e.g. `sudo apt install libmpv2` or `brew install mpv`)."
+        ),
         # Time slots
         "slot.manana": "Morning",
         "slot.tarde": "Afternoon",
@@ -862,6 +1096,10 @@ _HOME_EXACT_PAIRS: tuple[tuple[str, str], ...] = (
     ("Canciones sugeridas", "Suggested tracks"),
     ("Álbumes sugeridos", "Suggested albums"),
     ("Novedades", "New arrivals"),
+    ("Mixes y radios personalizadas", "Custom mixes and radios"),
+    ("Álbumes que te encantarán", "Albums you'll love"),
+    ("Temas recomendados y favoritos", "Recommended tracks & favorites"),
+    ("Tus playlists", "Your playlists"),
 )
 
 _HOME_PREFIX_PAIRS: tuple[tuple[str, str], ...] = (
@@ -922,6 +1160,28 @@ def localize_time_slot(slot: str, *, lang: Optional[str] = None) -> str:
     if key in TRANSLATIONS[DEFAULT_LANGUAGE]:
         return tr(key, lang=lang)
     return slot or "-"
+
+
+def localize_pillar(pillar: str, *, lang: Optional[str] = None) -> str:
+    """Localiza una clave interna de pilar de curación preservando las claves guardadas."""
+    clean = str(pillar or "").strip().lower()
+    if not clean:
+        return "-"
+    key = f"pillar.{clean}"
+    if key in TRANSLATIONS[DEFAULT_LANGUAGE]:
+        return tr(key, lang=lang)
+    return clean.replace("_", " ").title()
+
+
+def localize_cooldown_reason(reason: str, *, lang: Optional[str] = None) -> str:
+    """Localiza una clave interna de motivo de cooldown preservando las claves guardadas."""
+    clean = str(reason or "").strip().lower()
+    if not clean:
+        return "-"
+    key = f"cooldown_reason.{clean}"
+    if key in TRANSLATIONS[DEFAULT_LANGUAGE]:
+        return tr(key, lang=lang)
+    return clean.replace("_", " ").title()
 
 
 def localize_quality_option(quality_id: str, *, lang: Optional[str] = None) -> tuple[str, str]:

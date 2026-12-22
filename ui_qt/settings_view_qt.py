@@ -47,6 +47,8 @@ from dj_memory import TIME_SLOTS
 from i18n import (
     get_language,
     localize_cache_label,
+    localize_cooldown_reason,
+    localize_pillar,
     localize_quality_option,
     localize_time_slot,
     tr,
@@ -204,6 +206,7 @@ class SettingsViewWidget(QWidget):
         self._build_voices_section()
         self._build_memory_section()
         self._build_integrations_section()
+        self._mem_cooldown_status_state: Optional[tuple[str, dict[str, Any]]] = None
 
         for gb, key in _settings_group_bindings(self):
             gb.setTitle(_escape_qt_mnemonic(tr(key)))
@@ -400,7 +403,11 @@ class SettingsViewWidget(QWidget):
             self.lbl_edge_status.setText(tr("settings.voices_catalog_idle"))
 
         self._retranslate_persona_and_memory_combos()
+        prev_cd_state = self._mem_cooldown_status_state
         self.refresh_memory_panel()
+        if prev_cd_state is not None and prev_cd_state[0] in ("settings.memory_select_first", "settings.memory_unblocked"):
+            self._mem_cooldown_status_state = prev_cd_state
+            self.lbl_mem_cooldown_status.setText(tr(prev_cd_state[0], **prev_cd_state[1]))
 
     # ------------------------------------------------------------------
     # Navegación de sub-apartados y refresco de estado
@@ -1229,7 +1236,10 @@ class SettingsViewWidget(QWidget):
         summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
         top_artists = [str(a[0]) if isinstance(a, (list, tuple)) else str(a) for a in summary.get("top_artists", [])[:5]]
         top_vibes = [str(v[0]) if isinstance(v, (list, tuple)) else str(v) for v in summary.get("top_vibes", [])[:5]]
-        top_pillars = [str(p[0]) if isinstance(p, (list, tuple)) else str(p) for p in summary.get("top_pillars", [])[:5]]
+        top_pillars = [
+            localize_pillar(str(p[0]) if isinstance(p, (list, tuple)) else str(p))
+            for p in summary.get("top_pillars", [])[:5]
+        ]
 
         if top_artists or top_vibes or top_pillars:
             self.lbl_mem_summary.setText(
@@ -1258,7 +1268,7 @@ class SettingsViewWidget(QWidget):
             hours = max(0, int(round(float(item.get("remaining_seconds", 0)) / 3600.0)))
             label = tr(
                 "settings.memory_cooldown_track",
-                reason=str(item.get("reason") or "played"),
+                reason=localize_cooldown_reason(str(item.get("reason") or "played")),
                 hours=hours,
                 artist=str(item.get("artist") or "?"),
                 title=str(item.get("title") or "?"),
@@ -1276,7 +1286,7 @@ class SettingsViewWidget(QWidget):
             hours = max(0, int(round(float(item.get("remaining_seconds", 0)) / 3600.0)))
             label = tr(
                 "settings.memory_cooldown_artist",
-                reason=str(item.get("reason") or "recent_48h"),
+                reason=localize_cooldown_reason(str(item.get("reason") or "recent_48h")),
                 hours=hours,
                 artist=art,
             )
@@ -1285,13 +1295,16 @@ class SettingsViewWidget(QWidget):
             self.lst_mem_cooldowns.addItem(li)
 
         if self.lst_mem_cooldowns.count() == 0:
+            self._mem_cooldown_status_state = ("settings.memory_cooldowns_empty", {})
             self.lbl_mem_cooldown_status.setText(tr("settings.memory_cooldowns_empty"))
         else:
+            self._mem_cooldown_status_state = None
             self.lbl_mem_cooldown_status.setText("")
 
     def _unblock_selected_cooldown(self) -> None:
         item = self.lst_mem_cooldowns.currentItem()
         if item is None:
+            self._mem_cooldown_status_state = ("settings.memory_select_first", {})
             self.lbl_mem_cooldown_status.setText(tr("settings.memory_select_first"))
             return
         data = item.data(Qt.ItemDataRole.UserRole)
@@ -1304,6 +1317,7 @@ class SettingsViewWidget(QWidget):
         elif kind == "artist" and self._ui.cb.on_unblock_artist is not None:
             count = int(self._ui.cb.on_unblock_artist(key) or 0)
         self.refresh_memory_panel()
+        self._mem_cooldown_status_state = ("settings.memory_unblocked", {"count": count, "label": label})
         self.lbl_mem_cooldown_status.setText(tr("settings.memory_unblocked", count=count, label=label))
 
     def _open_export_memory_dialog(self) -> None:

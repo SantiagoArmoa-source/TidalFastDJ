@@ -251,6 +251,8 @@ class TrackMetadata:
     cover_url: Optional[str]
     audio_quality: Optional[str] = None
     explicit: bool = False
+    artist_id: Optional[int] = None
+    artists: tuple[tuple[Optional[int], str], ...] = ()
 
     @property
     def duration_formatted(self) -> str:
@@ -520,7 +522,7 @@ class TidalEngine:
         try:
             login, future = self.session.login_oauth()
         except Exception as exc:
-            raise TidalAuthError(f"Error al iniciar OAuth Device Flow con TIDAL: {exc}") from exc
+            raise TidalAuthError(i18n_tr("tidal_err.oauth_start", error=exc)) from exc
 
         verification_url = getattr(login, "verification_uri_complete", "") or getattr(
             login, "verification_uri", ""
@@ -540,12 +542,12 @@ class TidalEngine:
         try:
             future.result()
         except Exception as exc:
-            raise TidalAuthError(f"La autorización de TIDAL falló o expiró: {exc}") from exc
+            raise TidalAuthError(i18n_tr("tidal_err.oauth_failed", error=exc)) from exc
 
         with self._auth_lock:
             if not self.session.check_login():
                 self._authenticated = False
-                raise TidalAuthError("No se pudo verificar la sesión tras el login OAuth.")
+                raise TidalAuthError(i18n_tr("tidal_err.oauth_verify"))
 
             self._authenticated = True
             self._save_session()
@@ -656,14 +658,10 @@ class TidalEngine:
     def _ensure_authenticated(self) -> None:
         with self._auth_lock:
             if not self.is_authenticated:
-                raise TidalAuthError(
-                    "No hay una sesión activa de TIDAL. Llama a `authenticate()` primero."
-                )
+                raise TidalAuthError(i18n_tr("tidal_err.no_session"))
             if self._is_token_expiring_soon(EXPIRY_REFRESH_MARGIN_SECONDS):
                 if not self.verify_login_remote():
-                    raise TidalAuthError(
-                        "La sesión de TIDAL expiró y no pudo renovarse automáticamente."
-                    )
+                    raise TidalAuthError(i18n_tr("tidal_err.session_expired"))
             self._sync_persisted_session_if_rotated()
 
     def clear_nav_cache(self) -> None:
@@ -832,7 +830,7 @@ class TidalEngine:
             self._set_nav_cached(cache_key, items)
             return items
         except Exception as exc:
-            raise TidalEngineError(f"No se pudieron cargar tus álbumes favoritos: {exc}") from exc
+            raise TidalEngineError(i18n_tr("tidal_err.fav_albums", error=exc)) from exc
 
     def get_user_playlists(
         self,
@@ -853,7 +851,7 @@ class TidalEngine:
             self._set_nav_cached(cache_key, items)
             return items
         except Exception as exc:
-            raise TidalEngineError(f"No se pudieron cargar tus playlists: {exc}") from exc
+            raise TidalEngineError(i18n_tr("tidal_err.user_playlists", error=exc)) from exc
 
     def get_user_mixes(self, *, force_refresh: bool = False) -> list[MixSummary]:
         """Devuelve los Mixes personalizados de TIDAL del usuario (My Mixes)."""
@@ -906,7 +904,7 @@ class TidalEngine:
                 seen.add(tid)
                 ids.append(tid)
         if not ids:
-            raise TidalEngineError("No hay pistas válidas para guardar en la playlist.")
+            raise TidalEngineError(i18n_tr("tidal_err.no_valid_playlist_tracks"))
         try:
             playlist = self.session.user.create_playlist(clean_title, clean_desc)
             playlist.add(ids)
@@ -925,7 +923,7 @@ class TidalEngine:
                 )
             return summary
         except Exception as exc:
-            raise TidalEngineError(f"No se pudo crear la playlist en TIDAL: {exc}") from exc
+            raise TidalEngineError(i18n_tr("tidal_err.create_playlist", error=exc)) from exc
 
     def get_playlist_tracks(self, playlist_id: str, limit: int = 50) -> list[TrackMetadata]:
         """Obtiene las pistas de una playlist por su UUID."""
@@ -935,7 +933,7 @@ class TidalEngine:
             raw = pl.tracks(limit=limit)
             return [self._extract_metadata(t) for t in raw]
         except Exception as exc:
-            raise TidalEngineError(f"No se pudieron cargar las pistas de la playlist: {exc}") from exc
+            raise TidalEngineError(i18n_tr("tidal_err.playlist_tracks", error=exc)) from exc
 
     def get_album_tracks(self, album_id: int, limit: int = 50) -> list[TrackMetadata]:
         """Obtiene las pistas de un álbum por su ID."""
@@ -945,7 +943,7 @@ class TidalEngine:
             raw = alb.tracks(limit=limit)
             return [self._extract_metadata(t) for t in raw]
         except Exception as exc:
-            raise TidalEngineError(f"No se pudieron cargar las pistas del álbum: {exc}") from exc
+            raise TidalEngineError(i18n_tr("tidal_err.album_tracks", error=exc)) from exc
 
     def get_artist_top_tracks(self, artist_id: int, limit: int = 25) -> list[TrackMetadata]:
         """Obtiene las canciones más populares de un artista."""
@@ -955,7 +953,157 @@ class TidalEngine:
             raw = art.get_top_tracks(limit=limit)
             return [self._extract_metadata(t) for t in raw]
         except Exception as exc:
-            raise TidalEngineError(f"No se pudieron cargar temas del artista: {exc}") from exc
+            raise TidalEngineError(i18n_tr("tidal_err.artist_tracks", error=exc)) from exc
+
+    def _fetch_paginated_artist_releases(
+        self,
+        artist_obj: Any,
+        method_name: str,
+        *,
+        page_size: int = 100,
+        max_items: int = 300,
+        exclude_ids: Optional[set[int]] = None,
+    ) -> list[AlbumSummary]:
+        """Pagina lanzamientos de un artista con `limit`/`offset`, tope seguro y deduplicación."""
+        fn = getattr(artist_obj, method_name, None)
+        if not callable(fn):
+            return []
+
+        eff_page = max(1, int(page_size))
+        eff_max = max(1, int(max_items))
+        excluded = set(exclude_ids or ())
+        seen_raw_ids: set[int] = set()
+        seen_ids: set[int] = set()
+        collected: list[tuple[int, AlbumSummary]] = []
+        order = 0
+        offset = 0
+        supports_offset = True
+
+        while len(collected) < eff_max and offset < eff_max * 2:
+            raw_items: list[Any]
+            try:
+                if supports_offset:
+                    raw_items = list(fn(limit=eff_page, offset=offset) or [])
+                else:
+                    raw_items = list(fn(limit=eff_page) or [])
+            except TypeError:
+                if supports_offset:
+                    supports_offset = False
+                    try:
+                        raw_items = list(fn(limit=eff_page) or [])
+                    except TypeError:
+                        try:
+                            raw_items = list(fn() or [])
+                        except Exception as exc:
+                            logger.debug("Error en %s (fallback): %s", method_name, exc)
+                            break
+                    except Exception as exc:
+                        logger.debug("Error en %s (fallback limit): %s", method_name, exc)
+                        break
+                else:
+                    try:
+                        raw_items = list(fn() or [])
+                    except Exception as exc:
+                        logger.debug("Error en %s: %s", method_name, exc)
+                        break
+            except Exception as exc:
+                logger.debug("Error en %s (offset=%s): %s", method_name, offset, exc)
+                break
+
+            if not raw_items:
+                break
+
+            new_raw_count = 0
+            for raw_alb in raw_items:
+                try:
+                    summary = self._extract_album(raw_alb)
+                except Exception:
+                    continue
+                aid = summary.album_id
+                if not aid:
+                    continue
+                if aid not in seen_raw_ids:
+                    seen_raw_ids.add(aid)
+                    new_raw_count += 1
+                if aid not in excluded and aid not in seen_ids:
+                    seen_ids.add(aid)
+                    collected.append((order, summary))
+                    order += 1
+
+            # Detiene si no soporta paginación, la página vino corta o la API repite los mismos IDs crudos
+            if not supports_offset or len(raw_items) < eff_page or new_raw_count == 0:
+                break
+            offset += len(raw_items)
+
+        collected.sort(key=lambda pair: (-(pair[1].year or 0), pair[0]))
+        return [alb for _, alb in collected[:eff_max]]
+
+    def get_artist_albums(self, artist_id: int, limit: Optional[int] = None) -> list[AlbumSummary]:
+        """Obtiene los álbumes de estudio de un artista paginados (sin mezclar EPs/singles)."""
+        self._ensure_authenticated()
+        try:
+            art = self.session.artist(int(artist_id))
+        except Exception as exc:
+            logger.debug("No se pudo instanciar artista %s para álbumes: %s", artist_id, exc)
+            return []
+
+        items = self._fetch_paginated_artist_releases(art, "get_albums", page_size=100, max_items=300)
+        if limit is not None and int(limit) > 0:
+            return items[: int(limit)]
+        return items
+
+    def get_artist_ep_singles(
+        self,
+        artist_id: int,
+        limit: Optional[int] = None,
+        *,
+        exclude_album_ids: Optional[set[int]] = None,
+    ) -> list[AlbumSummary]:
+        """Obtiene EPs y singles de un artista paginados, excluyendo IDs ya presentes en álbumes."""
+        self._ensure_authenticated()
+        try:
+            art = self.session.artist(int(artist_id))
+        except Exception as exc:
+            logger.debug("No se pudo instanciar artista %s para EPs/singles: %s", artist_id, exc)
+            return []
+
+        items = self._fetch_paginated_artist_releases(
+            art,
+            "get_ep_singles",
+            page_size=100,
+            max_items=300,
+            exclude_ids=exclude_album_ids,
+        )
+        if limit is not None and int(limit) > 0:
+            return items[: int(limit)]
+        return items
+
+    def get_artist_discography(self, artist_id: int) -> tuple[list[AlbumSummary], list[AlbumSummary]]:
+        """Obtiene `(albums, singles)` separados con tolerancia independiente a errores."""
+        try:
+            albums = self.get_artist_albums(artist_id)
+        except Exception as exc:
+            logger.debug("Error cargando álbumes de artista %s: %s", artist_id, exc)
+            albums = []
+        album_ids = {a.album_id for a in albums if a.album_id}
+        try:
+            singles = self.get_artist_ep_singles(artist_id, exclude_album_ids=album_ids)
+        except Exception as exc:
+            logger.debug("Error cargando EPs/singles de artista %s: %s", artist_id, exc)
+            singles = []
+        return albums, singles
+
+    def resolve_artist_by_name(self, artist_name: str) -> Optional[ArtistSummary]:
+        """Resuelve un `ArtistSummary` buscando por nombre de artista."""
+        self._ensure_authenticated()
+        clean = (artist_name or "").strip()
+        if not clean:
+            return None
+        obj = self._resolve_artist_object(clean)
+        if obj is None:
+            return None
+        summary = self._extract_artist(obj)
+        return summary if summary.artist_id else None
 
     def get_mix_tracks(self, mix_id: str) -> list[TrackMetadata]:
         """Obtiene las pistas dentro de un Mix personalizado de TIDAL."""
@@ -1520,28 +1668,28 @@ class TidalEngine:
                 if mixes:
                     for m in mixes[:10]:
                         seen_mix_ids.add(m.mix_id)
-                    sections.append(HomeSection(title="Mixes y radios personalizadas", kind="mixes", items=mixes[:10]))
+                    sections.append(HomeSection(title=i18n_tr("home.mixes_custom"), kind="mixes", items=mixes[:10]))
             except Exception:
                 pass
         if "albums" not in kinds_present:
             try:
                 fav_albums = [a for a in self.get_favorite_albums(limit=10) if a.album_id not in seen_album_ids]
                 if fav_albums:
-                    sections.append(HomeSection(title="Álbumes que te encantarán", kind="albums", items=fav_albums))
+                    sections.append(HomeSection(title=i18n_tr("home.albums_love"), kind="albums", items=fav_albums))
             except Exception:
                 pass
         if "tracks" not in kinds_present:
             try:
                 fav_tracks = [t for t in self.get_favorite_tracks(limit=9) if t.track_id not in seen_track_ids]
                 if fav_tracks:
-                    sections.append(HomeSection(title="Temas recomendados y favoritos", kind="tracks", items=fav_tracks))
+                    sections.append(HomeSection(title=i18n_tr("home.tracks_recommended"), kind="tracks", items=fav_tracks))
             except Exception:
                 pass
         if "playlists" not in kinds_present:
             try:
                 pls = [p for p in self.get_user_playlists(limit=10) if p.playlist_id not in seen_playlist_ids]
                 if pls:
-                    sections.append(HomeSection(title="Tus playlists", kind="playlists", items=pls))
+                    sections.append(HomeSection(title=i18n_tr("home.your_playlists"), kind="playlists", items=pls))
             except Exception:
                 pass
 
@@ -1553,13 +1701,14 @@ class TidalEngine:
     @classmethod
     def _extract_album(cls, album: Any) -> AlbumSummary:
         artist_obj = getattr(album, "artist", None)
-        artist_name = getattr(artist_obj, "name", "Artista desconocido") if artist_obj else "Artista desconocido"
+        unknown_artist = i18n_tr("meta.unknown_artist")
+        artist_name = getattr(artist_obj, "name", unknown_artist) if artist_obj else unknown_artist
         q_raw = getattr(album, "audio_quality", None)
         q_str = str(q_raw.value if hasattr(q_raw, "value") else q_raw) if q_raw else None
         year_val = getattr(album, "year", None)
         return AlbumSummary(
             album_id=int(getattr(album, "id", 0) or 0),
-            title=str(getattr(album, "name", "Álbum")),
+            title=str(getattr(album, "name", i18n_tr("meta.album_fallback"))),
             artist=str(artist_name),
             num_tracks=int(getattr(album, "num_tracks", 0) or 0),
             year=int(year_val) if year_val else None,
@@ -1571,7 +1720,7 @@ class TidalEngine:
     def _extract_artist(cls, artist: Any) -> ArtistSummary:
         return ArtistSummary(
             artist_id=int(getattr(artist, "id", 0) or 0),
-            name=str(getattr(artist, "name", "Artista")),
+            name=str(getattr(artist, "name", i18n_tr("meta.artist_fallback"))),
             cover_url=cls._safe_image_url(artist, 320),
         )
 
@@ -1602,7 +1751,7 @@ class TidalEngine:
         try:
             return self.session.track(int(track_id))
         except Exception as exc:
-            raise TidalEngineError(f"No se pudo obtener la pista ID {track_id}: {exc}") from exc
+            raise TidalEngineError(i18n_tr("tidal_err.get_track", track_id=track_id, error=exc)) from exc
 
     def get_track_metadata(self, track_or_id: int | Any) -> TrackMetadata:
         """Obtiene los metadatos normalizados de una pista por ID u objeto Track."""
@@ -1627,20 +1776,51 @@ class TidalEngine:
         artist_obj = getattr(track, "artist", None)
         artists_list = getattr(track, "artists", None) or []
 
+        unknown_artist = i18n_tr("meta.unknown_artist")
         if artists_list:
             artist_name = ", ".join(
                 getattr(a, "name", "") for a in artists_list if getattr(a, "name", "")
             )
         elif artist_obj is not None:
-            artist_name = getattr(artist_obj, "name", "Artista desconocido")
+            artist_name = getattr(artist_obj, "name", unknown_artist)
         else:
-            artist_name = "Artista desconocido"
+            artist_name = unknown_artist
 
         album_obj = getattr(track, "album", None)
-        album_name = getattr(album_obj, "name", "Álbum desconocido") if album_obj else ""
+        album_name = getattr(album_obj, "name", i18n_tr("meta.unknown_album")) if album_obj else ""
 
         quality_raw = getattr(track, "audio_quality", None)
         quality_str = str(quality_raw.value if hasattr(quality_raw, "value") else quality_raw) if quality_raw else None
+
+        artist_id_val: Optional[int] = None
+        raw_aid = getattr(artist_obj, "id", None) if artist_obj is not None else None
+        if not raw_aid and artists_list:
+            raw_aid = getattr(artists_list[0], "id", None)
+        if raw_aid:
+            try:
+                artist_id_val = int(raw_aid)
+            except (TypeError, ValueError):
+                artist_id_val = None
+
+        parsed_artists: list[tuple[Optional[int], str]] = []
+        seen_artists: set[tuple[Optional[int], str]] = set()
+        for a in artists_list:
+            a_name = str(getattr(a, "name", "") or "").strip()
+            if not a_name:
+                continue
+            raw_item_id = getattr(a, "id", None)
+            a_id: Optional[int] = None
+            if raw_item_id:
+                try:
+                    a_id = int(raw_item_id)
+                except (TypeError, ValueError):
+                    a_id = None
+            key = (a_id, a_name.casefold())
+            if key not in seen_artists:
+                seen_artists.add(key)
+                parsed_artists.append((a_id, a_name))
+        if not parsed_artists and artist_name and artist_name != "Artista desconocido":
+            parsed_artists.append((artist_id_val, artist_name.strip()))
 
         return TrackMetadata(
             track_id=int(track.id),
@@ -1651,6 +1831,8 @@ class TidalEngine:
             cover_url=self._extract_cover_url(track),
             audio_quality=quality_str,
             explicit=bool(getattr(track, "explicit", False)),
+            artist_id=artist_id_val,
+            artists=tuple(parsed_artists),
         )
 
     # ------------------------------------------------------------------
